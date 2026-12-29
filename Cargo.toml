@@ -43,7 +43,7 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-log = "0.2"
-tracing-opentelemetry = "0.29"
+tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 opentelemetry = "0.28"
 opentelemetry-appender-tracing = { version = "0.28", features = ["experimental_use_tracing_span_context"] }
