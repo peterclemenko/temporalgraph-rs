@@ -7,60 +7,225 @@ use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use temporalgraph_core::{
-    ContradictionDecision, CoreError, EntityEdge, EntityNode, EpisodicNode, ExtractedEdge,
-    ExtractedEntity, ExtractionResult, InMemoryGraphDriver, LlmClient, TemporalEngine,
+    ContradictionDecision, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodicEdge,
+    EpisodicNode, ExtractedEdge, ExtractedEntity, ExtractionResult, GraphDriver,
+    InMemoryGraphDriver, LlmClient, Subgraph, TemporalEngine,
 };
 use temporalgraph_http::{ProblemDetails, router};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-struct MockLlm;
+struct MockPipeLlm {
+    driver: Arc<dyn GraphDriver>,
+    groups: Vec<String>,
+    dims: Option<usize>,
+}
+
+impl MockPipeLlm {
+    fn new(driver: Arc<dyn GraphDriver>, groups: Vec<String>, dims: Option<usize>) -> Self {
+        Self {
+            driver,
+            groups,
+            dims,
+        }
+    }
+}
 
 #[async_trait]
-impl LlmClient for MockLlm {
+impl LlmClient for MockPipeLlm {
     async fn extract_episode(
         &self,
-        _episode: &EpisodicNode,
+        episode: &EpisodicNode,
         _existing_entities: &[EntityNode],
     ) -> Result<ExtractionResult, CoreError> {
-        Ok(ExtractionResult {
-            entities: vec![
-                ExtractedEntity {
-                    name: "Alice".to_string(),
-                    labels: vec!["Person".to_string()],
-                    summary: "Engineer".to_string(),
+        let mut entities = Vec::new();
+        let mut edges = Vec::new();
+        for line in episode.content.lines() {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            if parts.len() == 4 {
+                let src = parts[0].to_string();
+                let rel = parts[1].to_string();
+                let dst = parts[2].to_string();
+                let fact = parts[3].to_string();
+                entities.push(ExtractedEntity {
+                    name: src.clone(),
+                    labels: vec!["Entity".to_string()],
+                    summary: src.clone(),
                     attributes: json!({}),
-                },
-                ExtractedEntity {
-                    name: "Acme".to_string(),
-                    labels: vec!["Organization".to_string()],
-                    summary: "Company".to_string(),
+                });
+                entities.push(ExtractedEntity {
+                    name: dst.clone(),
+                    labels: vec!["Entity".to_string()],
+                    summary: dst.clone(),
                     attributes: json!({}),
-                },
-            ],
-            edges: vec![ExtractedEdge {
-                source_name: "Alice".to_string(),
-                target_name: "Acme".to_string(),
-                relation_name: "WORKS_AT".to_string(),
-                fact: "Alice works at Acme".to_string(),
-                valid_at: None,
-                invalid_at: None,
-                attributes: json!({}),
-            }],
-        })
+                });
+                edges.push(ExtractedEdge {
+                    source_name: src,
+                    target_name: dst,
+                    relation_name: rel,
+                    fact,
+                    valid_at: None,
+                    invalid_at: None,
+                    attributes: json!({}),
+                });
+            }
+        }
+        Ok(ExtractionResult { entities, edges })
     }
 
     async fn detect_contradictions(
         &self,
-        _new_edge: &ExtractedEdge,
+        new_edge: &ExtractedEdge,
         _new_valid_at: DateTime<Utc>,
         _existing_edges: &[EntityEdge],
     ) -> Result<ContradictionDecision, CoreError> {
-        Ok(ContradictionDecision::default())
+        let mut contradicted = Vec::new();
+        for group_id in &self.groups {
+            if let Some(src) = self
+                .driver
+                .find_entity_by_name(group_id, &new_edge.source_name)
+                .await?
+            {
+                for edge in self.driver.get_entity_edges(group_id, src.uuid).await? {
+                    if edge.source_node_uuid == src.uuid
+                        && edge.name == new_edge.relation_name
+                        && edge.fact != new_edge.fact
+                    {
+                        contradicted.push(edge.uuid);
+                    }
+                }
+            }
+        }
+        Ok(ContradictionDecision {
+            contradicted_edge_uuids: contradicted,
+            reason: Some("mock contradiction".to_string()),
+        })
     }
 
-    async fn embed(&self, _text: &str) -> Result<Option<Vec<f32>>, CoreError> {
-        Ok(None)
+    async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, CoreError> {
+        let Some(dims) = self.dims else {
+            return Ok(None);
+        };
+        let lower = text.to_lowercase();
+        let mut v = vec![0.0_f32; dims];
+        if dims >= 1 && lower.contains("acme") {
+            v[0] = 1.0;
+        }
+        if dims >= 2 && lower.contains("globex") {
+            v[1] = 1.0;
+        }
+        if dims >= 3 {
+            v[dims - 1] = 1.0;
+        }
+        Ok(Some(v))
+    }
+}
+
+/// Wrapper around [`InMemoryGraphDriver`] enforcing `max_embedding_dims = Some(4)`
+/// to test vector-dimension mismatch error mapping through the HTTP router.
+struct DimCheckedDriver {
+    inner: InMemoryGraphDriver,
+    dims: usize,
+}
+
+impl DimCheckedDriver {
+    fn new(dims: usize) -> Self {
+        Self {
+            inner: InMemoryGraphDriver::new(),
+            dims,
+        }
+    }
+}
+
+#[async_trait]
+impl GraphDriver for DimCheckedDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        let mut caps = self.inner.capabilities();
+        caps.max_embedding_dims = Some(self.dims);
+        caps
+    }
+    async fn health_check(&self) -> Result<(), CoreError> {
+        self.inner.health_check().await
+    }
+    async fn save_episode(&self, episode: &EpisodicNode) -> Result<(), CoreError> {
+        self.inner.save_episode(episode).await
+    }
+    async fn get_episode(&self, g: &str, u: Uuid) -> Result<Option<EpisodicNode>, CoreError> {
+        self.inner.get_episode(g, u).await
+    }
+    async fn list_episodes(&self, g: &str, l: usize) -> Result<Vec<EpisodicNode>, CoreError> {
+        self.inner.list_episodes(g, l).await
+    }
+    async fn save_entity(&self, entity: &EntityNode) -> Result<(), CoreError> {
+        self.inner.save_entity(entity).await
+    }
+    async fn get_entity(&self, g: &str, u: Uuid) -> Result<Option<EntityNode>, CoreError> {
+        self.inner.get_entity(g, u).await
+    }
+    async fn find_entity_by_name(&self, g: &str, n: &str) -> Result<Option<EntityNode>, CoreError> {
+        self.inner.find_entity_by_name(g, n).await
+    }
+    async fn save_episodic_edge(&self, edge: &EpisodicEdge) -> Result<(), CoreError> {
+        self.inner.save_episodic_edge(edge).await
+    }
+    async fn save_entity_edge(&self, edge: &EntityEdge) -> Result<(), CoreError> {
+        self.inner.save_entity_edge(edge).await
+    }
+    async fn get_entity_edge(&self, g: &str, u: Uuid) -> Result<Option<EntityEdge>, CoreError> {
+        self.inner.get_entity_edge(g, u).await
+    }
+    async fn get_entity_edges(&self, g: &str, u: Uuid) -> Result<Vec<EntityEdge>, CoreError> {
+        self.inner.get_entity_edges(g, u).await
+    }
+    async fn find_edges_between(
+        &self,
+        g: &str,
+        s: Uuid,
+        t: Uuid,
+        n: Option<&str>,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        self.inner.find_edges_between(g, s, t, n).await
+    }
+    async fn invalidate_edge(
+        &self,
+        g: &str,
+        u: Uuid,
+        inv: DateTime<Utc>,
+        exp: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        self.inner.invalidate_edge(g, u, inv, exp).await
+    }
+    async fn search_edges_text(
+        &self,
+        g: &str,
+        q: &str,
+        l: usize,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        self.inner.search_edges_text(g, q, l).await
+    }
+    async fn search_edges_vector(
+        &self,
+        g: &str,
+        embedding: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(EntityEdge, f32)>, CoreError> {
+        if embedding.len() != self.dims {
+            return Err(CoreError::Driver(format!(
+                "vector dimension mismatch: expected {}, got {}",
+                self.dims,
+                embedding.len()
+            )));
+        }
+        self.inner.search_edges_vector(g, embedding, limit).await
+    }
+    async fn get_subgraph(
+        &self,
+        g: &str,
+        c: Uuid,
+        h: usize,
+        a: Option<DateTime<Utc>>,
+    ) -> Result<Subgraph, CoreError> {
+        self.inner.get_subgraph(g, c, h, a).await
     }
 }
 
@@ -71,10 +236,9 @@ async fn read_json(resp: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn health_and_capabilities_endpoints() {
-    let engine = Arc::new(TemporalEngine::new(
-        Arc::new(InMemoryGraphDriver::new()),
-        Arc::new(MockLlm),
-    ));
+    let driver = Arc::new(DimCheckedDriver::new(4));
+    let llm = Arc::new(MockPipeLlm::new(driver.clone(), vec![], Some(4)));
+    let engine = Arc::new(TemporalEngine::new(driver, llm));
     let app = router(engine);
 
     let health = app
@@ -100,54 +264,57 @@ async fn health_and_capabilities_endpoints() {
         .await
         .unwrap();
     assert_eq!(caps.status(), StatusCode::OK);
-    assert_eq!(read_json(caps).await["driver_name"], "in-memory");
+    let caps_json = read_json(caps).await;
+    assert_eq!(caps_json["driver_name"], "in-memory");
+    assert_eq!(caps_json["supports_vector_search"], true);
+    assert_eq!(caps_json["supports_fulltext_search"], true);
+    assert_eq!(caps_json["supports_graph_traversal"], true);
+    assert_eq!(caps_json["max_embedding_dims"], 4);
 }
 
 #[tokio::test]
-async fn episodes_idempotency_search_history_neighbors_and_invalidation() {
-    let engine = Arc::new(TemporalEngine::new(
-        Arc::new(InMemoryGraphDriver::new()),
-        Arc::new(MockLlm),
-    ));
-    let app = router(engine);
+async fn episodes_idempotency_sources_timeline_and_bitemporal_search() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let g1 = format!("http-g1-{}", Uuid::new_v4());
+    let llm = Arc::new(MockPipeLlm::new(driver.clone(), vec![g1.clone()], Some(4)));
+    let engine = Arc::new(TemporalEngine::new(driver.clone(), llm));
+    let app = router(engine.clone());
 
+    // 1. EpisodeSource::Message + Idempotency-Key replay (201 then 200)
     let idem_key = Uuid::new_v4().to_string();
-    let ep_body = json!({
+    let ep1_body = json!({
         "name": "ep1",
-        "source": "text",
-        "content": "Alice works at Acme",
+        "source": "message",
+        "content": "Alice | WORKS_AT | Acme | Alice works at Acme",
         "reference_time": "2024-01-15T00:00:00Z"
     })
     .to_string();
 
-    // First POST -> 201 Created
     let resp1 = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/groups/g1/episodes")
+                .uri(format!("/v1/groups/{g1}/episodes"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", &idem_key)
-                .body(Body::from(ep_body.clone()))
+                .body(Body::from(ep1_body.clone()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::CREATED);
-    let body1 = read_json(resp1).await;
-    assert_eq!(body1["deduplicated"], false);
+    assert_eq!(read_json(resp1).await["deduplicated"], false);
 
-    // Second POST with same Idempotency-Key -> 200 OK & deduplicated
     let resp2 = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/groups/g1/episodes")
+                .uri(format!("/v1/groups/{g1}/episodes"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", &idem_key)
-                .body(Body::from(ep_body))
+                .body(Body::from(ep1_body))
                 .unwrap(),
         )
         .await
@@ -155,18 +322,20 @@ async fn episodes_idempotency_search_history_neighbors_and_invalidation() {
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(read_json(resp2).await["deduplicated"], true);
 
-    // Search
-    let search_resp = app
+    // 2. EpisodeSource::Json & Text (out-of-order)
+    let ep_json = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/groups/g1/search")
+                .uri(format!("/v1/groups/{g1}/episodes"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "query": "Alice Acme",
-                        "as_of": "2024-02-01T00:00:00Z"
+                        "name": "ep-json",
+                        "source": "json",
+                        "content": "Alice | WORKS_AT | Globex | Alice works at Globex",
+                        "reference_time": "2024-06-01T00:00:00Z"
                     })
                     .to_string(),
                 ))
@@ -174,48 +343,361 @@ async fn episodes_idempotency_search_history_neighbors_and_invalidation() {
         )
         .await
         .unwrap();
-    assert_eq!(search_resp.status(), StatusCode::OK);
-    let facts = read_json(search_resp).await;
-    let facts_arr = facts.as_array().unwrap();
-    assert_eq!(facts_arr.len(), 1);
-    let edge_uuid = facts_arr[0]["edge"]["uuid"].as_str().unwrap().to_string();
-    let alice_uuid = facts_arr[0]["edge"]["source_node_uuid"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert_eq!(ep_json.status(), StatusCode::CREATED);
+    assert_eq!(read_json(ep_json).await["edges_invalidated"], 1);
 
-    // Entity history
-    let hist_resp = app
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let tx_cutoff = Utc::now().to_rfc3339();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Late-arriving backfill with older valid_at (2024-01-05)
+    let ep_backfill = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/groups/g1/entities/{alice_uuid}/history"))
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/episodes"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "ep-backfill",
+                        "source": "text",
+                        "content": "Carol | FOUNDED | Acme | Carol founded Acme",
+                        "reference_time": "2024-01-05T00:00:00Z"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ep_backfill.status(), StatusCode::CREATED);
+
+    // Timeline is ordered valid_at DESC
+    let timeline = driver.list_episodes(&g1, 10).await.unwrap();
+    assert_eq!(timeline.len(), 3);
+    assert_eq!(timeline[0].name, "ep-json");
+    assert_eq!(timeline[1].name, "ep1");
+    assert_eq!(timeline[2].name, "ep-backfill");
+
+    // tx_as_of before backfill excludes Carol
+    let pre_tx_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/search"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": "Carol founded",
+                        "as_of": "2024-01-10T00:00:00Z",
+                        "tx_as_of": tx_cutoff
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pre_tx_resp.status(), StatusCode::OK);
+    let pre_tx_facts = read_json(pre_tx_resp).await;
+    assert!(
+        pre_tx_facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["edge"]["fact"] != "Carol founded Acme")
+    );
+
+    // Active search excludes superseded Acme; include_invalid=true surfaces it
+    let active_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/search"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "query": "Alice works" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let active_facts = read_json(active_resp).await;
+    assert!(
+        active_facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["edge"]["fact"] != "Alice works at Acme")
+    );
+
+    let incl_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/search"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "query": "Alice works", "include_invalid": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let incl_facts = read_json(incl_resp).await;
+    assert!(
+        incl_facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["edge"]["fact"] == "Alice works at Acme")
+    );
+}
+
+#[tokio::test]
+async fn history_bounded_neighbors_idempotent_invalidation_and_isolation() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let g1 = format!("http-iso-a-{}", Uuid::new_v4());
+    let g2 = format!("http-iso-b-{}", Uuid::new_v4());
+    let llm = Arc::new(MockPipeLlm::new(
+        driver.clone(),
+        vec![g1.clone(), g2.clone()],
+        Some(4),
+    ));
+    let engine = Arc::new(TemporalEngine::new(driver.clone(), llm));
+    let app = router(engine);
+
+    for (grp, content, ref_time) in [
+        (
+            &g1,
+            "Alice | WORKS_AT | Globex | Alice works at Globex\nGlobex | LOCATED_IN | Seattle | Globex is in Seattle",
+            "2024-02-01T00:00:00Z",
+        ),
+        (
+            &g2,
+            "Bob | WORKS_AT | Initech | Bob works at Initech",
+            "2024-02-01T00:00:00Z",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/groups/{grp}/episodes"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "ep",
+                            "source": "message",
+                            "content": content,
+                            "reference_time": ref_time
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    let alice = driver
+        .find_entity_by_name(&g1, "Alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let edge_uuid = driver.get_entity_edges(&g1, alice.uuid).await.unwrap()[0].uuid;
+
+    // Cross-group history isolation: Alice UUID in g2 -> 404
+    let cross_hist = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/groups/{g2}/entities/{}/history", alice.uuid))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(hist_resp.status(), StatusCode::OK);
+    assert_eq!(cross_hist.status(), StatusCode::NOT_FOUND);
+
+    // Bounded neighbors: max_hops = 0, 1, 2, 100
+    for (hops, expected_nodes) in [(0usize, 1usize), (1, 2), (2, 3), (100, 3)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/groups/{g1}/neighbors"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "center_node_uuid": alice.uuid,
+                            "max_hops": hops
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sg = read_json(resp).await;
+        assert_eq!(sg["nodes"].as_array().unwrap().len(), expected_nodes);
+    }
+
+    // Idempotent edge invalidation (called twice)
+    for _ in 0..2 {
+        let inv = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/groups/{g1}/edges/{edge_uuid}/invalidate"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "invalid_at": "2024-06-01T00:00:00Z" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv.status(), StatusCode::OK);
+        assert_eq!(read_json(inv).await["invalidated"], true);
+    }
+
+    // History with ?as_of=2024-03-01 still sees edge; ?as_of=2024-07-01 omits it
+    let hist_mar = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/groups/{g1}/entities/{}/history?as_of=2024-03-01T00:00:00Z",
+                    alice.uuid
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        read_json(hist_resp).await["edges"]
-            .as_array()
-            .unwrap()
-            .len(),
+        read_json(hist_mar).await["edges"].as_array().unwrap().len(),
         1
     );
 
-    // Neighbors
-    let neigh_resp = app
+    let hist_jul = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/groups/{g1}/entities/{}/history?as_of=2024-07-01T00:00:00Z",
+                    alice.uuid
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        read_json(hist_jul).await["edges"].as_array().unwrap().len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn error_mapping_and_failure_modes() {
+    let driver = Arc::new(DimCheckedDriver::new(4));
+    let g1 = format!("http-err-{}", Uuid::new_v4());
+    let llm = Arc::new(MockPipeLlm::new(driver.clone(), vec![g1.clone()], Some(4)));
+    let engine = Arc::new(TemporalEngine::new(driver, llm));
+    let app = router(engine);
+
+    // 1. Vector dimension mismatch (oversized & empty) -> 400 ProblemDetails (not 500/503)
+    for bad_vec in [vec![1.0_f32; 7], vec![]] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/groups/{g1}/search"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "query": "Alice",
+                            "query_embedding": bad_vec
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/problem+json"
+        );
+        let prob: ProblemDetails = serde_json::from_value(read_json(resp).await).unwrap();
+        assert_eq!(prob.status, 400);
+    }
+
+    // 2. Malformed JSON -> 4xx
+    let malformed = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/groups/g1/neighbors")
+                .uri(format!("/v1/groups/{g1}/episodes"))
                 .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not valid json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(malformed.status().is_client_error());
+
+    // 3. Blank group_id (%20%20) -> 400 ProblemDetails
+    let blank_group = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/groups/%20%20/search")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "query": "test" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blank_group.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Invalid UUID path param -> 400
+    let bad_uuid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/groups/{g1}/entities/not-a-uuid/history"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_uuid.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Mismatched Idempotency-Key header vs body uuid -> 400 ProblemDetails
+    let mismatch = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/episodes"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", Uuid::new_v4().to_string())
                 .body(Body::from(
                     json!({
-                        "center_node_uuid": alice_uuid,
-                        "max_hops": 1
+                        "uuid": Uuid::new_v4(),
+                        "name": "ep",
+                        "content": "hello"
                     })
                     .to_string(),
                 ))
@@ -223,49 +705,70 @@ async fn episodes_idempotency_search_history_neighbors_and_invalidation() {
         )
         .await
         .unwrap();
-    assert_eq!(neigh_resp.status(), StatusCode::OK);
-    assert_eq!(
-        read_json(neigh_resp).await["nodes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+}
 
-    // Invalidate edge
-    let inv_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/groups/g1/edges/{edge_uuid}/invalidate"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "invalid_at": "2024-06-01T00:00:00Z" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(inv_resp.status(), StatusCode::OK);
-    assert_eq!(read_json(inv_resp).await["invalidated"], true);
+#[tokio::test]
+async fn concurrent_requests_across_distinct_groups() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let groups: Vec<String> = (0..4)
+        .map(|i| format!("http-conc-{i}-{}", Uuid::new_v4()))
+        .collect();
+    let llm = Arc::new(MockPipeLlm::new(driver.clone(), groups.clone(), Some(4)));
+    let engine = Arc::new(TemporalEngine::new(driver, llm));
+    let app = router(engine);
 
-    // 404 Problem Details on missing entity
-    let missing_id = Uuid::new_v4();
-    let not_found = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/groups/g1/entities/{missing_id}/history"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        not_found.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/problem+json"
-    );
-    let problem: ProblemDetails = serde_json::from_value(read_json(not_found).await).unwrap();
-    assert_eq!(problem.status, 404);
+    let mut handles = Vec::new();
+    for (idx, grp) in groups.iter().enumerate() {
+        let router_clone = app.clone();
+        let group_id = grp.clone();
+        handles.push(tokio::spawn(async move {
+            let create = router_clone
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/groups/{group_id}/episodes"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": format!("ep-{idx}"),
+                                "source": "message",
+                                "content": format!("User{idx} | OWNS | Item{idx} | User{idx} owns Item{idx}"),
+                                "reference_time": "2024-03-01T00:00:00Z"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create.status(), StatusCode::CREATED);
+
+            let search = router_clone
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/groups/{group_id}/search"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "query": format!("User{idx}") }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(search.status(), StatusCode::OK);
+            let facts = read_json(search).await;
+            assert_eq!(facts.as_array().unwrap().len(), 1);
+            assert_eq!(
+                facts[0]["edge"]["fact"],
+                format!("User{idx} owns Item{idx}")
+            );
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("concurrent HTTP task must not panic");
+    }
 }

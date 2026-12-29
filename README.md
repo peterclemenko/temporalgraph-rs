@@ -8,6 +8,14 @@ Bi-temporal knowledge graph engine in Rust with pluggable graph backends, OpenAI
 - **Nix (optional)**: `nix develop` provides the pinned Rust toolchain, `just`, `cmake`, `pkg-config`, `openssl`, `protobuf`, `zlib`, `podman`, and pre-commit hooks.
 - **Containers**: Rootless `podman` (or `docker`) with `docker.io` unqualified search registry configured (see `config/containers-registries.conf` and `nix/modules/devshell.nix`).
 
+## Documentation
+
+- [Rust Library Guide](docs/library.md) — embedding `temporalgraph-core`, `temporalgraph-llm`, and backend drivers (`grafeo`, `neo4j`, `falkordb`, `dgraph`)
+- [REST API & Server Guide](docs/rest.md) — running `temporalgraph-server` with `config/temporalgraph.ron`, `/v1` endpoints, `curl` examples, and RFC 9457 errors
+- [MCP Server (`stdio`) Guide](docs/mcp.md) — configuring `rmcp` `stdio` in agent harnesses, tool schemas, `group_id` scoping, and `stderr`-only logging
+- [Eventing Guide](docs/eventing.md) — `temporalgraph-events` broker adapters (`nats`, `mqtt`, `kafka`), post-commit emission, W3C `traceparent`, and backpressure
+- [Backend Database Schemas](docs/schemas.md) — logical bi-temporal model and concrete Neo4j, FalkorDB, Dgraph, and Grafeo schemas, indexes, and comparisons
+
 ## Backend `DriverCapabilities` Matrix (`v0.1.0`)
 
 | Backend | `supports_vector_search` | `supports_fulltext_search` | `supports_graph_traversal` | `supports_transactions` | `supports_batch_writes` | `max_embedding_dims` | Notes |

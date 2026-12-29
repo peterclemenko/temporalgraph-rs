@@ -42,3 +42,24 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = "0.29"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[[example]]
+name = "library_quickstart"
+path = "../../examples/library_quickstart.rs"
+required-features = ["grafeo"]
+
+[[example]]
+name = "eventing_bridge"
+path = "../../examples/eventing_bridge.rs"
+required-features = ["events-nats"]
+
+[[example]]
+name = "verify_schemas"
+path = "../../examples/verify_schemas.rs"
+required-features = ["grafeo"]

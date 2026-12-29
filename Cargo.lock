@@ -3467,13 +3467,16 @@ name = "temporalgraph-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum 0.8.9",
+ "chrono",
  "clap",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "ron",
  "serde",
+ "serde_json",
  "temporalgraph-core",
  "temporalgraph-driver-dgraph",
  "temporalgraph-driver-falkordb",
@@ -3487,6 +3490,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

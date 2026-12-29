@@ -112,6 +112,12 @@ impl From<CoreError> for ApiError {
                 "Resource Not Found",
                 format!("{kind} '{uuid}' not found in group '{group_id}'"),
             ),
+            CoreError::Driver(msg) if msg.contains("dimension mismatch") => Self::new(
+                StatusCode::BAD_REQUEST,
+                "urn:temporalgraph:error:invalid-embedding",
+                "Invalid Embedding Dimensions",
+                msg,
+            ),
             CoreError::Driver(msg) => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "urn:temporalgraph:error:driver",
