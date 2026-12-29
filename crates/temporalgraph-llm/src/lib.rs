@@ -11,7 +11,7 @@ pub mod error;
 pub mod openai;
 pub mod traits;
 
-pub use config::{LlmEndpointConfig, TemporalGraphConfig};
+pub use config::{LlmEndpointConfig, PromptOverrides, TemporalGraphConfig};
 pub use error::LlmError;
 pub use openai::{CumulativeUsage, OpenAiCompatibleClient};
 pub use traits::{Embedder, LlmExtractor, LlmResponse, TokenUsage};

@@ -101,17 +101,13 @@ async fn main() -> anyhow::Result<()> {
         mcp_http_path: None,
     });
     let stdio_mode = matches!(command, Command::McpStdio);
-    let tracer_provider = telemetry::init_telemetry(&cfg.telemetry, stdio_mode)?;
+    let mut telemetry_guard = telemetry::init_telemetry(&cfg.telemetry, stdio_mode)?;
 
     let llm = Arc::new(OpenAiCompatibleClient::new(cfg.llm.clone())?);
 
     let result = dispatch_backend(cfg, llm, command).await;
 
-    if let Some(provider) = tracer_provider
-        && let Err(err) = provider.shutdown()
-    {
-        tracing::warn!(error = ?err, "failed to flush OTLP tracer provider");
-    }
+    telemetry_guard.shutdown();
 
     result
 }
@@ -256,7 +252,12 @@ async fn run_command<D: GraphDriver + 'static, L: LlmClient + 'static>(
                     .await
                     .with_context(|| format!("failed to bind {bind_addr}"))?;
                 tracing::info!(%bind_addr, "temporalgraph-server listening");
-                axum::serve(listener, app).await?;
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                        tracing::info!("shutdown signal received; draining HTTP server");
+                    })
+                    .await?;
                 Ok(())
             }
         }

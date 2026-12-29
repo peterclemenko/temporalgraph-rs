@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
+pub use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult,
     PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
@@ -34,10 +34,7 @@ pub use rmcp::transport::streamable_http_server::{
 
 /// Initializes `tracing` strictly on `stderr` so `stdout` remains dedicated to MCP JSON-RPC.
 pub fn init_stdio_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .try_init();
+    let _ = temporalgraph_core::telemetry::init_stdio_telemetry("temporalgraph-mcp");
 }
 
 /// Parameters for `memory_add_episode`.
@@ -324,7 +321,15 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         };
 
         match self.engine.ingest_episode(input).await {
-            Ok(res) => tool_json_result(&res),
+            Ok(res) => {
+                tracing::info!(
+                    group_id = %res.group_id,
+                    episode_uuid = %res.episode_uuid,
+                    tool = "memory_add_episode",
+                    "mcp tool completed"
+                );
+                tool_json_result(&res)
+            }
             Err(err) => map_core_err_to_tool_or_protocol(err),
         }
     }
@@ -835,10 +840,12 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> ServerHandler for Tempora
 pub async fn serve_stdio<D: GraphDriver + 'static, L: LlmClient + 'static>(
     engine: Arc<TemporalEngine<D, L>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    init_stdio_tracing();
+    let mut guard = temporalgraph_core::telemetry::init_stdio_telemetry("temporalgraph-mcp");
     let server = TemporalGraphMcp::new(engine);
     let running = server.serve(rmcp::transport::stdio()).await?;
-    running.waiting().await?;
+    let res = running.waiting().await;
+    guard.shutdown();
+    res?;
     Ok(())
 }
 

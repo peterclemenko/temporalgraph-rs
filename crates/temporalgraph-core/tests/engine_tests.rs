@@ -648,3 +648,61 @@ async fn default_ontology_pack_batch_ingest_and_normalized_dedup() {
     let entities = driver.list_entities("g-batch", 20).await.unwrap();
     assert_eq!(entities.len(), 3);
 }
+
+#[tokio::test]
+async fn add_triplet_and_clear_data_isolates_groups() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(RelationScopedContradictionLlm {
+        driver: driver.clone(),
+    });
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    let g_a = format!("trip-a-{}", Uuid::new_v4());
+    let g_b = format!("trip-b-{}", Uuid::new_v4());
+
+    let e_a = engine
+        .add_triplet(
+            &g_a,
+            "Alice",
+            "Acme",
+            "WORKS_AT",
+            "Alice works at Acme",
+            Some(dt(2024, 1, 1)),
+        )
+        .await
+        .unwrap();
+    let e_b = engine
+        .add_triplet(
+            &g_b,
+            "Bob",
+            "Globex",
+            "WORKS_AT",
+            "Bob works at Globex",
+            Some(dt(2024, 1, 2)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(e_a.group_id, g_a);
+    assert_eq!(e_b.group_id, g_b);
+
+    engine.clear_data(std::slice::from_ref(&g_a)).await.unwrap();
+    assert!(driver.list_entities(&g_a, 10).await.unwrap().is_empty());
+    assert!(
+        driver
+            .get_entity_edge(&g_a, e_a.uuid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // group_b remains completely intact
+    assert_eq!(driver.list_entities(&g_b, 10).await.unwrap().len(), 2);
+    assert!(
+        driver
+            .get_entity_edge(&g_b, e_b.uuid)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

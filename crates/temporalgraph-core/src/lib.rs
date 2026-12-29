@@ -15,6 +15,8 @@ pub mod error;
 pub mod llm;
 pub mod mock;
 pub mod ontology;
+#[cfg(feature = "otel")]
+pub mod telemetry;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod types;

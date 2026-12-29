@@ -9,7 +9,7 @@ default = []
 streamable-http = ["rmcp/transport-streamable-http-server"]
 
 [dependencies]
-temporalgraph-core.workspace = true
+temporalgraph-core = { workspace = true, features = ["otel"] }
 
 chrono.workspace = true
 rmcp = { version = "3.17.1", features = ["server", "macros", "transport-io"] }
@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 uuid.workspace = true
 
 [dev-dependencies]

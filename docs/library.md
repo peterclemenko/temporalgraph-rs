@@ -79,6 +79,12 @@ let llm = Arc::new(OpenAiCompatibleClient::new(LlmEndpointConfig {
     base_url: "http://localhost:11434/v1".to_string(),
     chat_model: "qwen2.5:14b".to_string(),
     embedding_model: Some("nomic-embed-text".to_string()),
+    // Optional: override system/user prompt templates while keeping JSON schemas & temporal anchors fixed:
+    // prompts: temporalgraph_llm::PromptOverrides {
+    //     extract_system: Some("Custom domain instructions...".to_string()),
+    //     extract_user: Some("{{content}}".to_string()),
+    //     ..Default::default()
+    // },
     ..Default::default()
 })?);
 

@@ -25,6 +25,37 @@ fn default_true() -> bool {
     true
 }
 
+/// Optional caller-supplied prompt overrides for entity/edge extraction,
+/// contradiction detection, and community summarization.
+///
+/// Overrides replace only the prompt text; JSON output schemas, `group_id` scoping,
+/// and `reference_time` / `valid_at` temporal anchors remain strictly enforced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PromptOverrides {
+    /// Custom system prompt for episode entity/edge extraction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_system: Option<String>,
+    /// Custom user prompt template for episode extraction.
+    /// Supports `{{episode_name}}`, `{{group_id}}`, `{{reference_time}}`,
+    /// `{{known_entities}}`, `{{content}}`, and `{{ontology}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_user: Option<String>,
+    /// Custom system prompt for contradiction detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contradiction_system: Option<String>,
+    /// Custom user prompt template for contradiction detection.
+    /// Supports `{{new_fact}}`, `{{new_valid_at}}`, and `{{candidates}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contradiction_user: Option<String>,
+    /// Custom system prompt for community summarization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_system: Option<String>,
+    /// Custom user prompt template for community summarization.
+    /// Supports `{{group_id}}` and `{{members}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community_user: Option<String>,
+}
+
 /// Configuration for an OpenAI-compatible chat and embeddings endpoint
 /// (supports OpenAI, Ollama `/v1`, vLLM, llama.cpp, LM Studio, etc.).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -60,6 +91,9 @@ pub struct LlmEndpointConfig {
     /// Whether to include OpenAI `response_format: { type: "json_schema", ... }` in chat requests.
     #[serde(default = "default_true")]
     pub use_json_schema_response_format: bool,
+    /// Optional caller-supplied prompt template overrides.
+    #[serde(default)]
+    pub prompts: PromptOverrides,
 }
 
 impl Default for LlmEndpointConfig {
@@ -76,6 +110,7 @@ impl Default for LlmEndpointConfig {
             initial_backoff_ms: default_initial_backoff_ms(),
             max_backoff_ms: default_max_backoff_ms(),
             use_json_schema_response_format: true,
+            prompts: PromptOverrides::default(),
         }
     }
 }

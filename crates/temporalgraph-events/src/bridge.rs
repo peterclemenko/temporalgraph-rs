@@ -181,7 +181,14 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static, P: OutboundPublisherAdapt
         let bytes = serde_json::to_vec(&event)?;
         self.publisher
             .publish(group_id, &subject, &headers, &bytes)
-            .await
+            .await?;
+        tracing::info!(
+            group_id = %group_id,
+            event_type = %kind.as_str(),
+            event_id = %event.event_id,
+            "outbound event emitted"
+        );
+        Ok(())
     }
 
     /// Runs the consumer loop until `shutdown` signals `true` or the stream ends,

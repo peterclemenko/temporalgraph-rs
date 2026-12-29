@@ -329,6 +329,14 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             edges_invalidated,
         };
         self.idempotency_cache.insert(idem_key, result.clone());
+        tracing::info!(
+            group_id = %result.group_id,
+            episode_uuid = %result.episode_uuid,
+            entities = result.entities_processed,
+            edges_created = result.edges_created,
+            edges_invalidated = result.edges_invalidated,
+            "episode ingested"
+        );
         Ok(result)
     }
 
@@ -450,7 +458,9 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         let _guard = self.acquire_write_lock(tenant, group_id).await;
         self.driver
             .invalidate_edge(group_id, edge_uuid, invalid_at, Utc::now())
-            .await
+            .await?;
+        tracing::info!(group_id = %group_id, edge_uuid = %edge_uuid, "edge invalidated");
+        Ok(())
     }
 
     /// Searches facts in `query.group_id` using Reciprocal Rank Fusion (RRF) across
@@ -465,6 +475,7 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         if query.limit == 0 {
             return Ok(Vec::new());
         }
+        tracing::info!(group_id = %query.group_id, limit = query.limit, "executing bi-temporal search");
 
         let candidate_limit = (query.limit.saturating_mul(4)).max(20);
         let rrf_k = query.rrf_k.unwrap_or(DEFAULT_RRF_K).max(1.0);
@@ -821,6 +832,100 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
     pub async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
         self.idempotency_cache.retain(|(_, g, _), _| g != group_id);
         self.driver.delete_group(group_id).await
+    }
+
+    /// Directly adds a `(source, relation, target)` fact triplet to `group_id`,
+    /// resolving or creating both endpoint entities and computing embeddings.
+    pub async fn add_triplet(
+        &self,
+        group_id: &str,
+        source_name: &str,
+        target_name: &str,
+        relation_name: &str,
+        fact: &str,
+        valid_at: Option<DateTime<Utc>>,
+    ) -> Result<EntityEdge, CoreError> {
+        if group_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "group_id must not be empty".to_string(),
+            ));
+        }
+        let _guard = self.acquire_write_lock(DEFAULT_TENANT, group_id).await;
+        let now = Utc::now();
+        let edge_valid_at = valid_at.unwrap_or(now);
+        let existing_entities = self.driver.list_entities(group_id, 1000).await?;
+
+        let src_extracted = ExtractedEntity {
+            name: source_name.to_string(),
+            labels: vec!["Entity".to_string()],
+            summary: String::new(),
+            attributes: serde_json::Value::Object(serde_json::Map::new()),
+        };
+        let src = self
+            .resolve_or_create_entity(
+                group_id,
+                &src_extracted,
+                &existing_entities,
+                edge_valid_at,
+                now,
+            )
+            .await?;
+
+        let dst_extracted = ExtractedEntity {
+            name: target_name.to_string(),
+            labels: vec!["Entity".to_string()],
+            summary: String::new(),
+            attributes: serde_json::Value::Object(serde_json::Map::new()),
+        };
+        let dst = self
+            .resolve_or_create_entity(
+                group_id,
+                &dst_extracted,
+                &existing_entities,
+                edge_valid_at,
+                now,
+            )
+            .await?;
+
+        let fact_embedding = {
+            let _permit = self
+                .embedding_sem
+                .acquire()
+                .await
+                .map_err(|e| CoreError::Driver(format!("embedding semaphore closed: {e}")))?;
+            self.llm.embed(fact).await?
+        };
+
+        let edge = EntityEdge {
+            uuid: Uuid::new_v4(),
+            group_id: group_id.to_string(),
+            source_node_uuid: src.uuid,
+            target_node_uuid: dst.uuid,
+            name: relation_name.to_string(),
+            fact: fact.to_string(),
+            fact_embedding,
+            episodes: Vec::new(),
+            attributes: serde_json::Value::Object(serde_json::Map::new()),
+            valid_at: edge_valid_at,
+            invalid_at: None,
+            created_at: now,
+            expired_at: None,
+        };
+        self.driver.save_entity_edge(&edge).await?;
+        Ok(edge)
+    }
+
+    /// Clears all data strictly for the specified `group_ids` without affecting other groups.
+    pub async fn clear_data(&self, group_ids: &[String]) -> Result<(), CoreError> {
+        for group_id in group_ids {
+            if group_id.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "group_id must not be empty".to_string(),
+                ));
+            }
+            self.delete_group(group_id).await?;
+        }
+        Ok(())
     }
 
     /// Dedicated edge search surface (expands `edge_names` via configured [`OntologySchema`]).

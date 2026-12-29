@@ -105,3 +105,12 @@ Outbound broker headers always include:
 - **Backpressure**: `EventBridgeConfig::max_in_flight` (default `64`) bounds concurrent `process_delivery` tasks via `Semaphore`.
 - **Reconnects**: `EventBridgeConfig::max_reconnect_attempts` (default `3`) and `reconnect_backoff_ms` (default `100`) control `InboundConsumerAdapter::reconnect()` retries on transient broker errors.
 - **Replay & Idempotency**: Re-delivering a message with the same `uuid` / `idempotency-key` is safely deduplicated by `TemporalEngine::ingest_episode` (`deduplicated: true`, no duplicate edges).
+
+## OpenTelemetry Logs & Tracing
+
+`temporalgraph-server` bridges `tracing` spans (`tracing-opentelemetry`) and `tracing` events (`OpenTelemetryTracingBridge`) to OTLP gRPC (`opentelemetry-otlp`), correlating `trace_id`/`span_id` and `group_id` across `TemporalEngine` and `EventBridge`:
+
+- `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`): enables OTLP gRPC trace + log export (default endpoint `http://127.0.0.1:4317` when `telemetry.enable_otlp: true` in `config/temporalgraph.ron`).
+- `OTEL_SERVICE_NAME`: overrides `telemetry.service_name`.
+- `RUST_LOG`: controls log filter level (default `info`).
+- **Ordered Shutdown**: `TelemetryGuard` runs `force_flush()` followed by `shutdown()` on the logger and tracer providers on exit (including `Drop` / signal shutdown) so tail logs and spans are not lost.

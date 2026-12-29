@@ -1258,6 +1258,29 @@ impl GraphDriver for Neo4jDriver {
     }
 }
 
+/// Builds a Cypher `OR` temporal filter with unique, indexed parameter names per branch
+/// so later branches never overwrite earlier parameter bindings.
+pub fn build_disjoint_temporal_or_cypher(
+    alias: &str,
+    windows: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> (String, Vec<(String, String)>) {
+    if windows.is_empty() {
+        return ("true".to_string(), Vec::new());
+    }
+    let mut clauses = Vec::with_capacity(windows.len());
+    let mut params = Vec::with_capacity(windows.len() * 2);
+    for (idx, (start, end)) in windows.iter().enumerate() {
+        let s_key = format!("win_start_{idx}");
+        let e_key = format!("win_end_{idx}");
+        clauses.push(format!(
+            "({alias}.valid_at <= ${s_key} AND ({alias}.invalid_at = '' OR ${e_key} < {alias}.invalid_at))"
+        ));
+        params.push((s_key, start.to_rfc3339()));
+        params.push((e_key, end.to_rfc3339()));
+    }
+    (format!("({})", clauses.join(" OR ")), params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1315,24 @@ mod tests {
         assert!(stmts.iter().any(|s| s.contains("CREATE CONSTRAINT")));
         assert!(stmts.iter().any(|s| s.contains("FULLTEXT INDEX")));
         assert!(stmts.iter().any(|s| s.contains("`vector.dimensions`: 768")));
+    }
+
+    #[test]
+    fn disjoint_temporal_or_clauses_use_unique_param_names() {
+        use chrono::TimeZone;
+        let w0 = (
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap(),
+        );
+        let w1 = (
+            Utc.with_ymd_and_hms(2024, 6, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 7, 1, 0, 0, 0).unwrap(),
+        );
+        let (clause, params) = build_disjoint_temporal_or_cypher("r", &[w0, w1]);
+        assert!(clause.contains("$win_start_0"));
+        assert!(clause.contains("$win_start_1"));
+        let keys: std::collections::HashSet<&str> =
+            params.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys.len(), 4);
     }
 }

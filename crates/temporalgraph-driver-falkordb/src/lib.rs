@@ -176,7 +176,11 @@ impl FalkorDbDriver {
             .arg(cypher)
             .query_async(&mut conn)
             .await
-            .map_err(|e| CoreError::Driver(format!("falkordb GRAPH.QUERY error: {e}")))?;
+            .map_err(|e| {
+                // Scrub raw Cypher / query parameter values from error logs while keeping trace context.
+                tracing::error!(graph_key = %graph_key, error = %e, "falkordb GRAPH.QUERY failed");
+                CoreError::Driver(format!("falkordb GRAPH.QUERY error: {e}"))
+            })?;
 
         match val {
             RedisValue::Array(items) => Ok(items),
@@ -334,16 +338,39 @@ fn strip_reserved_edge_keys(mut attrs: serde_json::Value) -> serde_json::Value {
 }
 
 fn row_to_entity_edge(cols: &[RedisValue]) -> Result<EntityEdge, CoreError> {
+    row_to_entity_edge_with_endpoints(cols, false)
+}
+
+fn row_to_entity_edge_with_endpoints(
+    cols: &[RedisValue],
+    read_endpoints: bool,
+) -> Result<EntityEdge, CoreError> {
     let json_str = cols
         .first()
         .and_then(redis_val_to_string)
         .ok_or_else(|| CoreError::Driver("missing edge payload".to_string()))?;
     let v: serde_json::Value = serde_json::from_str(&json_str)?;
+    let source_node_uuid = if read_endpoints {
+        match cols.get(1).and_then(redis_val_to_string) {
+            Some(s) if !s.is_empty() => parse_uuid(&s)?,
+            _ => parse_uuid(v["source_node_uuid"].as_str().unwrap_or_default())?,
+        }
+    } else {
+        parse_uuid(v["source_node_uuid"].as_str().unwrap_or_default())?
+    };
+    let target_node_uuid = if read_endpoints {
+        match cols.get(2).and_then(redis_val_to_string) {
+            Some(s) if !s.is_empty() => parse_uuid(&s)?,
+            _ => parse_uuid(v["target_node_uuid"].as_str().unwrap_or_default())?,
+        }
+    } else {
+        parse_uuid(v["target_node_uuid"].as_str().unwrap_or_default())?
+    };
     Ok(EntityEdge {
         uuid: parse_uuid(v["uuid"].as_str().unwrap_or_default())?,
         group_id: v["group_id"].as_str().unwrap_or_default().to_string(),
-        source_node_uuid: parse_uuid(v["source_node_uuid"].as_str().unwrap_or_default())?,
-        target_node_uuid: parse_uuid(v["target_node_uuid"].as_str().unwrap_or_default())?,
+        source_node_uuid,
+        target_node_uuid,
         name: v["name"].as_str().unwrap_or_default().to_string(),
         fact: v["fact"].as_str().unwrap_or_default().to_string(),
         fact_embedding: serde_json::from_value(v["fact_embedding"].clone()).ok(),
@@ -618,7 +645,7 @@ impl GraphDriver for FalkorDbDriver {
         let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
-            .map(|cols| row_to_entity_edge(cols))
+            .map(|cols| row_to_entity_edge_with_endpoints(cols, true))
             .collect()
     }
 
@@ -646,7 +673,7 @@ impl GraphDriver for FalkorDbDriver {
         let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
-            .map(|cols| row_to_entity_edge(cols))
+            .map(|cols| row_to_entity_edge_with_endpoints(cols, true))
             .collect()
     }
 
@@ -683,7 +710,7 @@ impl GraphDriver for FalkorDbDriver {
                     ("limit", serde_json::json!(limit)),
                 ],
                 "MATCH ()-[r:RELATES_TO { group_id: $group_id }]->() \
-                 RETURN r.payload ORDER BY r.valid_at DESC LIMIT $limit",
+                 RETURN r.payload, startNode(r).uuid, endNode(r).uuid ORDER BY r.valid_at DESC LIMIT $limit",
             )?
         } else {
             format_cypher_with_params(
@@ -694,13 +721,13 @@ impl GraphDriver for FalkorDbDriver {
                 ],
                 "MATCH ()-[r:RELATES_TO { group_id: $group_id }]->() \
                  WHERE toLower(r.fact) CONTAINS $needle OR toLower(r.name) CONTAINS $needle \
-                 RETURN r.payload ORDER BY r.valid_at DESC LIMIT $limit",
+                 RETURN r.payload, startNode(r).uuid, endNode(r).uuid ORDER BY r.valid_at DESC LIMIT $limit",
             )?
         };
         let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
-            .map(|cols| row_to_entity_edge(cols))
+            .map(|cols| row_to_entity_edge_with_endpoints(cols, true))
             .collect()
     }
 
@@ -908,6 +935,29 @@ impl GraphDriver for FalkorDbDriver {
     }
 }
 
+/// Builds a Cypher `OR` temporal filter with unique, indexed parameter names per branch
+/// so later branches never overwrite earlier parameter bindings.
+pub fn build_disjoint_temporal_or_cypher(
+    alias: &str,
+    windows: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> (String, Vec<(String, serde_json::Value)>) {
+    if windows.is_empty() {
+        return ("true".to_string(), Vec::new());
+    }
+    let mut clauses = Vec::with_capacity(windows.len());
+    let mut params = Vec::with_capacity(windows.len() * 2);
+    for (idx, (start, end)) in windows.iter().enumerate() {
+        let s_key = format!("win_start_{idx}");
+        let e_key = format!("win_end_{idx}");
+        clauses.push(format!(
+            "({alias}.valid_at <= ${s_key} AND ({alias}.invalid_at = '' OR ${e_key} < {alias}.invalid_at))"
+        ));
+        params.push((s_key, serde_json::json!(start.to_rfc3339())));
+        params.push((e_key, serde_json::json!(end.to_rfc3339())));
+    }
+    (format!("({})", clauses.join(" OR ")), params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,6 +987,27 @@ mod tests {
             "custom": "kept"
         }));
         assert_eq!(cleaned, serde_json::json!({"custom": "kept"}));
+    }
+
+    #[test]
+    fn disjoint_temporal_or_clauses_use_unique_param_names() {
+        use chrono::TimeZone;
+        let w0 = (
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap(),
+        );
+        let w1 = (
+            Utc.with_ymd_and_hms(2024, 6, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 7, 1, 0, 0, 0).unwrap(),
+        );
+        let (clause, params) = build_disjoint_temporal_or_cypher("r", &[w0, w1]);
+        assert!(clause.contains("$win_start_0"));
+        assert!(clause.contains("$win_end_0"));
+        assert!(clause.contains("$win_start_1"));
+        assert!(clause.contains("$win_end_1"));
+        let keys: std::collections::HashSet<&str> =
+            params.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys.len(), 4);
     }
 
     #[test]

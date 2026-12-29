@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use temporalgraph_core::test_support::{
-    run_capability_honesty_suite, run_concurrency_contract_suite, run_core10_parity_suite,
-    run_differential_parity_suite, run_driver_contract_suite, run_edge_case_contract_suite,
-    run_episodic_temporal_suite, run_graphiti_feature_suite,
+    ContractMockLlm, run_capability_honesty_suite, run_concurrency_contract_suite,
+    run_core10_parity_suite, run_differential_parity_suite, run_driver_contract_suite,
+    run_edge_case_contract_suite, run_episodic_temporal_suite, run_graphiti_feature_suite,
 };
-use temporalgraph_core::{EntityNode, GraphDriver};
+use temporalgraph_core::{EntityNode, GraphDriver, TemporalEngine};
 use temporalgraph_driver_falkordb::{FalkorDbConfig, FalkorDbDriver};
 use uuid::Uuid;
 
@@ -93,6 +93,80 @@ async fn falkordb_episodic_temporal_suite() {
 async fn falkordb_core10_parity_suite() {
     let driver = connect_falkordb("core10").await;
     run_core10_parity_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_fulltext_endpoints_and_clear_data_isolation() {
+    let driver = connect_falkordb("ft_endpoints").await;
+    let g_a = format!("ft-a-{}", Uuid::new_v4());
+    let g_b = format!("ft-b-{}", Uuid::new_v4());
+
+    let llm = Arc::new(ContractMockLlm::new(
+        driver.clone(),
+        vec![g_a.clone(), g_b.clone()],
+    ));
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    let e_a = engine
+        .add_triplet(
+            &g_a,
+            "Alice",
+            "Acme",
+            "WORKS_AT",
+            "Alice works at Acme_Corp",
+            None,
+        )
+        .await
+        .expect("add_triplet group A");
+    let e_b = engine
+        .add_triplet(
+            &g_b,
+            "Bob",
+            "Globex",
+            "WORKS_AT",
+            "Bob works at Globex_Corp",
+            None,
+        )
+        .await
+        .expect("add_triplet group B");
+
+    // Fulltext search reads startNode(r).uuid / endNode(r).uuid directly from matched relationship
+    let hits_a = driver
+        .search_edges_text(&g_a, "Acme_Corp", 5)
+        .await
+        .expect("fulltext search group A");
+    assert_eq!(hits_a.len(), 1);
+    assert_eq!(hits_a[0].uuid, e_a.uuid);
+    assert_eq!(hits_a[0].source_node_uuid, e_a.source_node_uuid);
+    assert_eq!(hits_a[0].target_node_uuid, e_a.target_node_uuid);
+
+    // Underscore token query is safe and returns both matching facts in group A without error
+    let underscore_hits = driver
+        .search_edges_text(&g_a, "_", 5)
+        .await
+        .expect("underscore fulltext search");
+    assert_eq!(underscore_hits.len(), 1);
+
+    // clear_data([g_a]) deletes only g_a's graph key, leaving g_b completely intact
+    engine
+        .clear_data(std::slice::from_ref(&g_a))
+        .await
+        .expect("clear_data group A");
+    assert!(driver.list_entities(&g_a, 10).await.unwrap().is_empty());
+
+    let hits_b = driver
+        .search_edges_text(&g_b, "Globex_Corp", 5)
+        .await
+        .expect("group B must remain intact");
+    assert_eq!(hits_b.len(), 1);
+    assert_eq!(hits_b[0].uuid, e_b.uuid);
+
+    engine
+        .clear_data(std::slice::from_ref(&g_b))
+        .await
+        .expect("clear_data group B");
     driver.delete_graph().await.expect("delete_graph");
 }
 

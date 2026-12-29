@@ -1040,6 +1040,28 @@ impl GraphDriver for DgraphDriver {
     }
 }
 
+/// Builds a DQL `OR` temporal filter with unique, indexed parameter names per branch
+/// so later branches never overwrite earlier parameter bindings.
+pub fn build_disjoint_temporal_or_dql(
+    windows: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> (String, HashMap<String, String>) {
+    if windows.is_empty() {
+        return (String::new(), HashMap::new());
+    }
+    let mut clauses = Vec::with_capacity(windows.len());
+    let mut vars = HashMap::with_capacity(windows.len() * 2);
+    for (idx, (start, end)) in windows.iter().enumerate() {
+        let s_key = format!("$win_start_{idx}");
+        let e_key = format!("$win_end_{idx}");
+        clauses.push(format!(
+            "(le(tg_valid_at, {s_key}) AND (NOT has(tg_invalid_at) OR lt({e_key}, tg_invalid_at)))"
+        ));
+        vars.insert(s_key, start.to_rfc3339());
+        vars.insert(e_key, end.to_rfc3339());
+    }
+    (format!("({})", clauses.join(" OR ")), vars)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1053,5 +1075,22 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: DgraphConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn disjoint_temporal_or_dql_uses_unique_var_names() {
+        use chrono::TimeZone;
+        let w0 = (
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap(),
+        );
+        let w1 = (
+            Utc.with_ymd_and_hms(2024, 6, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2024, 7, 1, 0, 0, 0).unwrap(),
+        );
+        let (filter, vars) = build_disjoint_temporal_or_dql(&[w0, w1]);
+        assert!(filter.contains("$win_start_0"));
+        assert!(filter.contains("$win_start_1"));
+        assert_eq!(vars.len(), 4);
     }
 }

@@ -400,6 +400,12 @@ async fn add_episode<D: GraphDriver + 'static, L: LlmClient + 'static>(
     };
 
     let result = engine.ingest_episode(input).await?;
+    tracing::info!(
+        group_id = %result.group_id,
+        episode_uuid = %result.episode_uuid,
+        deduplicated = result.deduplicated,
+        "http episode ingested"
+    );
     let status = if result.deduplicated {
         StatusCode::OK
     } else {
@@ -424,7 +430,13 @@ async fn search_facts<D: GraphDriver + 'static, L: LlmClient + 'static>(
     query.include_invalid = body.include_invalid.unwrap_or(false);
     query.rrf_k = body.rrf_k;
 
+    let group_id_log = query.group_id.clone();
     let facts = engine.search(query).await?;
+    tracing::info!(
+        group_id = %group_id_log,
+        result_count = facts.len(),
+        "http search completed"
+    );
     Ok((StatusCode::OK, Json(facts)))
 }
 

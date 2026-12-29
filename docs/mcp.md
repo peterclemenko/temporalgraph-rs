@@ -3,7 +3,9 @@
 `temporalgraph-mcp` exposes `TemporalEngine` tools and read-only resources using `rmcp`.
 
 > [!IMPORTANT]
-> In `mcp-stdio` mode, `tracing` and all diagnostic logs are directed **strictly to `stderr`** (`init_stdio_tracing()` / `telemetry::init_telemetry(..., stdio_mode = true)`) so `stdout` remains clean JSON-RPC framing.
+> In `mcp-stdio` mode, `tracing` and all diagnostic logs are directed **strictly to `stderr`** (`temporalgraph_core::telemetry::init_stdio_telemetry`, with `with_writer(std::io::stderr)` and `with_ansi(false)`) so `stdout` remains clean JSON-RPC framing.
+>
+> When OTLP export is enabled via `config/temporalgraph.ron` (`telemetry.enable_otlp: true`) or `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (plus optional `OTEL_SERVICE_NAME` and `RUST_LOG`), `tracing` spans and events are bridged to OpenTelemetry (`tracing-opentelemetry` + `OpenTelemetryTracingBridge`) with `trace_id`/`span_id` correlation, and `TelemetryGuard` calls `force_flush()` + ordered `shutdown()` on exit so tail logs are not lost.
 
 ## Agent Harness Configuration (`stdio`)
 
