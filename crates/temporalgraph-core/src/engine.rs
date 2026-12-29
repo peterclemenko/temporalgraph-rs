@@ -202,7 +202,7 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
                     if existing.valid_at <= new_valid_at {
                         // Normal chronological supersession: invalidate the older fact at new_valid_at.
                         let should_invalidate =
-                            existing.invalid_at.map_or(true, |inv| inv > new_valid_at);
+                            existing.invalid_at.is_none_or(|inv| inv > new_valid_at);
                         if should_invalidate {
                             self.driver
                                 .invalidate_edge(&group_id, existing.uuid, new_valid_at, now)

@@ -71,9 +71,11 @@ impl LlmClient for TestLlm {
     }
 }
 
+type PublishedEvent = (String, String, HashMap<String, String>, OutboundEvent);
+
 #[derive(Default)]
 struct MockPublisher {
-    published: Mutex<Vec<(String, String, HashMap<String, String>, OutboundEvent)>>,
+    published: Mutex<Vec<PublishedEvent>>,
 }
 
 #[async_trait]

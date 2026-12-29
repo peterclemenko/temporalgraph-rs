@@ -203,13 +203,13 @@ pub struct EntityEdge {
 impl EntityEdge {
     /// Returns `true` if this fact is valid at domain time `t` (`valid_at <= t < invalid_at`).
     pub fn is_valid_at(&self, t: DateTime<Utc>) -> bool {
-        self.valid_at <= t && self.invalid_at.map_or(true, |inv| t < inv)
+        self.valid_at <= t && self.invalid_at.is_none_or(|inv| t < inv)
     }
 
     /// Returns `true` if this record was known at transaction time `tx`
     /// (`created_at <= tx < expired_at`).
     pub fn is_known_at(&self, tx: DateTime<Utc>) -> bool {
-        self.created_at <= tx && self.expired_at.map_or(true, |exp| tx < exp)
+        self.created_at <= tx && self.expired_at.is_none_or(|exp| tx < exp)
     }
 
     /// Evaluates whether this edge matches a query's temporal filters.
@@ -224,10 +224,10 @@ impl EntityEdge {
         tx_as_of: Option<DateTime<Utc>>,
         include_invalid: bool,
     ) -> bool {
-        if let Some(tx) = tx_as_of {
-            if !self.is_known_at(tx) {
-                return false;
-            }
+        if let Some(tx) = tx_as_of
+            && !self.is_known_at(tx)
+        {
+            return false;
         }
         match as_of {
             Some(t) => include_invalid || self.is_valid_at(t),

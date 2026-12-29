@@ -127,8 +127,8 @@ fn redis_val_to_string(val: &RedisValue) -> Option<String> {
 
 fn extract_rows(resp: &[RedisValue]) -> Vec<Vec<RedisValue>> {
     // FalkorDB GRAPH.QUERY returns [header, rows, stats] (or [rows, stats] for writes).
-    if resp.len() >= 3 {
-        if let RedisValue::Array(rows) = &resp[1] {
+    if resp.len() >= 3
+        && let RedisValue::Array(rows) = &resp[1] {
             return rows
                 .iter()
                 .filter_map(|r| match r {
@@ -137,7 +137,6 @@ fn extract_rows(resp: &[RedisValue]) -> Vec<Vec<RedisValue>> {
                 })
                 .collect();
         }
-    }
     Vec::new()
 }
 
@@ -586,7 +585,7 @@ impl GraphDriver for FalkorDbDriver {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
-        let hops = max_hops.max(1).min(8);
+        let hops = max_hops.clamp(1, 8);
         let q = format_cypher_with_params(
             &[
                 ("group_id", serde_json::json!(group_id)),

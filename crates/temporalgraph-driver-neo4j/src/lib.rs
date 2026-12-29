@@ -924,7 +924,7 @@ impl GraphDriver for Neo4jDriver {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
-        let hops = max_hops.max(1).min(8);
+        let hops = max_hops.clamp(1, 8);
         let cypher = format!(
             "MATCH (center:Entity {{ group_id: $group_id, uuid: $center_uuid }}) \
              OPTIONAL MATCH (center)-[r:RELATES_TO*1..{hops}]-(other:Entity {{ group_id: $group_id }}) \

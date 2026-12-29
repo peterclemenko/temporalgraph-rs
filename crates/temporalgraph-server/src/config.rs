@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use temporalgraph_llm::LlmEndpointConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum BackendKind {
+    #[default]
     InMemory,
     Neo4j,
     FalkorDb,
@@ -13,11 +15,6 @@ pub enum BackendKind {
     Grafeo,
 }
 
-impl Default for BackendKind {
-    fn default() -> Self {
-        Self::InMemory
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpServerConfig {

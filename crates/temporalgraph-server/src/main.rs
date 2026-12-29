@@ -101,11 +101,10 @@ async fn main() -> anyhow::Result<()> {
 
     let result = dispatch_backend(cfg, llm, command).await;
 
-    if let Some(provider) = tracer_provider {
-        if let Err(err) = provider.shutdown() {
+    if let Some(provider) = tracer_provider
+        && let Err(err) = provider.shutdown() {
             tracing::warn!(error = ?err, "failed to flush OTLP tracer provider");
         }
-    }
 
     result
 }

@@ -213,7 +213,7 @@ impl GraphDriver for InMemoryGraphDriver {
                     .filter(|e| {
                         e.source_node_uuid == source_uuid
                             && e.target_node_uuid == target_uuid
-                            && name.map_or(true, |n| e.name == n)
+                            && name.is_none_or(|n| e.name == n)
                     })
                     .cloned()
                     .collect()
