@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use temporalgraph_core::{
-    ContradictionDecision, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodicEdge,
-    EpisodicNode, ExtractedEdge, ExtractedEntity, ExtractionResult, GraphDriver,
+    CommunityNode, ContradictionDecision, CoreError, DriverCapabilities, EntityEdge, EntityNode,
+    EpisodicEdge, EpisodicNode, ExtractedEdge, ExtractedEntity, ExtractionResult, GraphDriver,
     InMemoryGraphDriver, LlmClient, Subgraph, TemporalEngine,
 };
 use temporalgraph_http::{ProblemDetails, router};
@@ -226,6 +226,24 @@ impl GraphDriver for DimCheckedDriver {
         a: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
         self.inner.get_subgraph(g, c, h, a).await
+    }
+    async fn list_entities(&self, g: &str, l: usize) -> Result<Vec<EntityNode>, CoreError> {
+        self.inner.list_entities(g, l).await
+    }
+    async fn delete_episode(&self, g: &str, u: Uuid) -> Result<bool, CoreError> {
+        self.inner.delete_episode(g, u).await
+    }
+    async fn delete_entity_edges_by_type(&self, g: &str, e: &str) -> Result<usize, CoreError> {
+        self.inner.delete_entity_edges_by_type(g, e).await
+    }
+    async fn delete_group(&self, g: &str) -> Result<(), CoreError> {
+        self.inner.delete_group(g).await
+    }
+    async fn save_community(&self, c: &CommunityNode) -> Result<(), CoreError> {
+        self.inner.save_community(c).await
+    }
+    async fn list_communities(&self, g: &str, l: usize) -> Result<Vec<CommunityNode>, CoreError> {
+        self.inner.list_communities(g, l).await
     }
 }
 
@@ -771,4 +789,191 @@ async fn concurrent_requests_across_distinct_groups() {
     for h in handles {
         h.await.expect("concurrent HTTP task must not panic");
     }
+}
+
+#[tokio::test]
+async fn core10_update_delete_search_presets_and_communities() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let g1 = format!("http-c10-{}", Uuid::new_v4());
+    let llm = Arc::new(MockPipeLlm::new(driver.clone(), vec![g1.clone()], Some(4)));
+    let engine = Arc::new(TemporalEngine::new(driver.clone(), llm));
+    let app = router(engine);
+
+    let create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/episodes"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "ep-c10",
+                        "source": "message",
+                        "content": "Alice | MANAGES | Bob | Alice manages Bob",
+                        "reference_time": "2024-01-15T00:00:00Z"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let ep_uuid = read_json(create).await["episode_uuid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let alice = driver
+        .find_entity_by_name(&g1, "Alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let edge_uuid = driver.get_entity_edges(&g1, alice.uuid).await.unwrap()[0].uuid;
+
+    // PUT episode, entity, edge
+    let put_ep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/groups/{g1}/episodes/{ep_uuid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "ep-c10-v2" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_ep.status(), StatusCode::OK);
+    assert_eq!(read_json(put_ep).await["name"], "ep-c10-v2");
+
+    let put_ent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/groups/{g1}/entities/{}", alice.uuid))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "name": "Alice Smith", "labels": ["Employee"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_ent.status(), StatusCode::OK);
+    assert_eq!(read_json(put_ent).await["name"], "Alice Smith");
+
+    let put_edge = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/groups/{g1}/edges/{edge_uuid}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "fact": "Alice Smith manages Bob" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_edge.status(), StatusCode::OK);
+
+    // Search nodes & search episodes
+    let s_nodes = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/search/nodes"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "query": "Alice", "labels": ["Employee"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(s_nodes).await.as_array().unwrap().len(), 1);
+
+    let s_eps = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/search/episodes"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "query": "ep-c10-v2" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(s_eps).await.as_array().unwrap().len(), 1);
+
+    // Build & list communities
+    let b_comm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/groups/{g1}/communities/build"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_comm.status(), StatusCode::OK);
+
+    let l_comm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/groups/{g1}/communities"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(!read_json(l_comm).await.as_array().unwrap().is_empty());
+
+    // Delete episode, delete edges by type, delete group
+    let d_ep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/groups/{g1}/episodes/{ep_uuid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(d_ep).await["deleted"], true);
+
+    let d_edges = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/groups/{g1}/edges?edge_name=MANAGES"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(d_edges).await["deleted"], 1);
+
+    let d_grp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/groups/{g1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_json(d_grp).await["deleted"], true);
 }

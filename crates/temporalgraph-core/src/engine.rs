@@ -1,16 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 
 use crate::driver::GraphDriver;
 use crate::error::CoreError;
 use crate::llm::{ExtractedEntity, LlmClient};
+use crate::ontology::OntologySchema;
 use crate::types::{
-    EntityEdge, EntityNode, EpisodeInput, EpisodicEdge, EpisodicNode, IngestResult, ScoredFact,
+    BuildCommunitiesResult, CommunityNode, EntityEdge, EntityNode, EpisodeInput,
+    EpisodeSearchResult, EpisodicEdge, EpisodicNode, IngestResult, NodeSearchResult, ScoredFact,
     SearchQuery, Subgraph,
 };
 
@@ -20,6 +22,27 @@ const DEFAULT_RRF_K: f32 = 60.0;
 type ScopeTuple = (String, String);
 type IdempotencyKey = (String, String, Uuid);
 
+/// Concurrency pacing and community-detection configuration for [`TemporalEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Maximum concurrent LLM extraction / contradiction calls (default `4`).
+    pub max_concurrent_extractions: usize,
+    /// Maximum concurrent LLM embedding calls (default `8`).
+    pub max_concurrent_embeddings: usize,
+    /// Maximum label-propagation sweeps for [`TemporalEngine::build_communities`] (default `10`).
+    pub community_max_sweeps: usize,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_extractions: 4,
+            max_concurrent_embeddings: 8,
+            community_max_sweeps: 10,
+        }
+    }
+}
+
 /// Transport-free bi-temporal knowledge graph engine.
 ///
 /// Coordinates entity/fact extraction via [`LlmClient`], persistence via [`GraphDriver`],
@@ -28,19 +51,49 @@ type IdempotencyKey = (String, String, Uuid);
 pub struct TemporalEngine<D: GraphDriver, L: LlmClient> {
     driver: Arc<D>,
     llm: Arc<L>,
+    config: EngineConfig,
+    ontology: Option<OntologySchema>,
+    extraction_sem: Arc<Semaphore>,
+    embedding_sem: Arc<Semaphore>,
     write_locks: DashMap<ScopeTuple, Arc<Mutex<()>>>,
     idempotency_cache: DashMap<IdempotencyKey, IngestResult>,
 }
 
 impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
-    /// Creates a new [`TemporalEngine`] backed by `driver` and `llm`.
+    /// Creates a new [`TemporalEngine`] backed by `driver` and `llm` with default [`EngineConfig`].
     pub fn new(driver: Arc<D>, llm: Arc<L>) -> Self {
+        Self::with_config(driver, llm, EngineConfig::default(), None)
+    }
+
+    /// Creates a new [`TemporalEngine`] with explicit [`EngineConfig`] and optional [`OntologySchema`].
+    pub fn with_config(
+        driver: Arc<D>,
+        llm: Arc<L>,
+        config: EngineConfig,
+        ontology: Option<OntologySchema>,
+    ) -> Self {
+        let extraction_permits = config.max_concurrent_extractions.max(1);
+        let embedding_permits = config.max_concurrent_embeddings.max(1);
         Self {
             driver,
             llm,
+            config,
+            ontology,
+            extraction_sem: Arc::new(Semaphore::new(extraction_permits)),
+            embedding_sem: Arc::new(Semaphore::new(embedding_permits)),
             write_locks: DashMap::new(),
             idempotency_cache: DashMap::new(),
         }
+    }
+
+    /// Returns the active [`EngineConfig`].
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Returns the configured [`OntologySchema`], if any.
+    pub fn ontology(&self) -> Option<&OntologySchema> {
+        self.ontology.as_ref()
     }
 
     /// Returns a reference to the underlying [`GraphDriver`].
@@ -133,7 +186,17 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             entity_edges: Vec::new(),
         };
 
-        let extraction = self.llm.extract_episode(&episode, &[]).await?;
+        let extraction = {
+            let _permit = self
+                .extraction_sem
+                .acquire()
+                .await
+                .map_err(|e| CoreError::Driver(format!("extraction semaphore closed: {e}")))?;
+            self.llm.extract_episode(&episode, &[]).await?
+        };
+        if let Some(ref ontology) = self.ontology {
+            ontology.validate_extraction(&extraction)?;
+        }
 
         let mut entity_map: HashMap<String, EntityNode> = HashMap::new();
         for extracted in &extraction.entities {
@@ -273,7 +336,14 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             return Ok(existing);
         }
 
-        let name_embedding = self.llm.embed(&extracted.name).await?;
+        let name_embedding = {
+            let _permit = self
+                .embedding_sem
+                .acquire()
+                .await
+                .map_err(|e| CoreError::Driver(format!("embedding semaphore closed: {e}")))?;
+            self.llm.embed(&extracted.name).await?
+        };
         let entity = EntityNode {
             uuid: Uuid::new_v4(),
             group_id: group_id.to_string(),
@@ -559,5 +629,423 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         limit: usize,
     ) -> Result<Vec<EpisodicNode>, CoreError> {
         self.driver.list_episodes(group_id, limit).await
+    }
+
+    /// Returns an [`EpisodicNode`] and all [`EntityEdge`]s referencing it in `episodes`.
+    pub async fn get_episode_provenance(
+        &self,
+        group_id: &str,
+        episode_uuid: Uuid,
+    ) -> Result<(Option<EpisodicNode>, Vec<EntityEdge>), CoreError> {
+        let ep = self.driver.get_episode(group_id, episode_uuid).await?;
+        let Some(ref episode) = ep else {
+            return Ok((None, Vec::new()));
+        };
+        let mut edges = Vec::new();
+        for edge_uuid in &episode.entity_edges {
+            if let Some(edge) = self.driver.get_entity_edge(group_id, *edge_uuid).await? {
+                edges.push(edge);
+            }
+        }
+        Ok((ep, edges))
+    }
+
+    /// Updates an [`EpisodicNode`] by `group_id` and `uuid`.
+    pub async fn update_episode(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+        name: Option<String>,
+        content: Option<String>,
+        reference_time: Option<DateTime<Utc>>,
+    ) -> Result<EpisodicNode, CoreError> {
+        let mut ep = self
+            .driver
+            .get_episode(group_id, uuid)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "episode",
+                group_id: group_id.to_string(),
+                uuid,
+            })?;
+        if let Some(n) = name {
+            ep.name = n;
+        }
+        if let Some(c) = content {
+            ep.content = c;
+        }
+        if let Some(t) = reference_time {
+            ep.valid_at = t;
+        }
+        self.driver.save_episode(&ep).await?;
+        Ok(ep)
+    }
+
+    /// Updates an [`EntityNode`] by `group_id` and `uuid`, regenerating `name_embedding` if `name` changes.
+    pub async fn update_entity(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+        name: Option<String>,
+        labels: Option<Vec<String>>,
+        summary: Option<String>,
+        attributes: Option<serde_json::Value>,
+    ) -> Result<EntityNode, CoreError> {
+        let mut entity = self
+            .driver
+            .get_entity(group_id, uuid)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "entity",
+                group_id: group_id.to_string(),
+                uuid,
+            })?;
+        if let Some(n) = name
+            && n != entity.name
+        {
+            let _permit = self
+                .embedding_sem
+                .acquire()
+                .await
+                .map_err(|e| CoreError::Driver(format!("embedding semaphore closed: {e}")))?;
+            entity.name_embedding = self.llm.embed(&n).await?;
+            entity.name = n;
+        }
+        if let Some(l) = labels {
+            entity.labels = l;
+        }
+        if let Some(s) = summary {
+            entity.summary = s;
+        }
+        if let Some(a) = attributes {
+            entity.attributes = a;
+        }
+        self.driver.save_entity(&entity).await?;
+        Ok(entity)
+    }
+
+    /// Updates an [`EntityEdge`] by `group_id` and `uuid`, regenerating `fact_embedding` if `fact` changes.
+    pub async fn update_entity_edge(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+        name: Option<String>,
+        fact: Option<String>,
+        attributes: Option<serde_json::Value>,
+    ) -> Result<EntityEdge, CoreError> {
+        let mut edge = self
+            .driver
+            .get_entity_edge(group_id, uuid)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "entity_edge",
+                group_id: group_id.to_string(),
+                uuid,
+            })?;
+        if let Some(n) = name {
+            edge.name = n;
+        }
+        if let Some(f) = fact
+            && f != edge.fact
+        {
+            let _permit = self
+                .embedding_sem
+                .acquire()
+                .await
+                .map_err(|e| CoreError::Driver(format!("embedding semaphore closed: {e}")))?;
+            edge.fact_embedding = self.llm.embed(&f).await?;
+            edge.fact = f;
+        }
+        if let Some(a) = attributes {
+            edge.attributes = a;
+        }
+        self.driver.save_entity_edge(&edge).await?;
+        Ok(edge)
+    }
+
+    /// Deletes a single episode by `group_id` and `uuid` and clears any cached idempotency entry.
+    pub async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        self.idempotency_cache
+            .retain(|(_, g, u), _| !(g == group_id && *u == uuid));
+        self.driver.delete_episode(group_id, uuid).await
+    }
+
+    /// Deletes all [`EntityEdge`]s matching `edge_name` in `group_id`.
+    pub async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        self.driver
+            .delete_entity_edges_by_type(group_id, edge_name)
+            .await
+    }
+
+    /// Purges all records in `group_id`.
+    pub async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.idempotency_cache.retain(|(_, g, _), _| g != group_id);
+        self.driver.delete_group(group_id).await
+    }
+
+    /// Dedicated edge search surface (expands `edge_names` via configured [`OntologySchema`]).
+    pub async fn search_edges(&self, mut query: SearchQuery) -> Result<Vec<ScoredFact>, CoreError> {
+        if let Some(ref ontology) = self.ontology
+            && !query.edge_names.is_empty()
+        {
+            let mut expanded = Vec::new();
+            for name in &query.edge_names {
+                expanded.extend(ontology.expand_edge_type(name));
+            }
+            query.edge_names = expanded;
+        }
+        self.search(query).await
+    }
+
+    /// Dedicated entity-node search surface with optional ontology parent-type expansion.
+    pub async fn search_nodes(
+        &self,
+        group_id: &str,
+        query: &str,
+        labels: &[String],
+        limit: usize,
+    ) -> Result<Vec<NodeSearchResult>, CoreError> {
+        if group_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "group_id must not be empty".to_string(),
+            ));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let expanded_labels: Vec<String> = if let Some(ref ontology) = self.ontology {
+            labels
+                .iter()
+                .flat_map(|l| ontology.expand_entity_type(l))
+                .collect()
+        } else {
+            labels.to_vec()
+        };
+
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+
+        let entities = self.driver.list_entities(group_id, 1000).await?;
+        let mut results: Vec<NodeSearchResult> = entities
+            .into_iter()
+            .filter(|e| {
+                expanded_labels.is_empty()
+                    || e.labels
+                        .iter()
+                        .any(|l| expanded_labels.iter().any(|x| x == l))
+            })
+            .filter_map(|e| {
+                if tokens.is_empty() {
+                    return Some(NodeSearchResult {
+                        entity: e,
+                        score: 1.0,
+                    });
+                }
+                let hay = format!("{} {}", e.name, e.summary).to_lowercase();
+                let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+                if hits > 0 {
+                    Some(NodeSearchResult {
+                        entity: e,
+                        score: hits as f32 / tokens.len() as f32,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.entity.uuid.cmp(&b.entity.uuid))
+        });
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    /// Dedicated episode search surface.
+    pub async fn search_episodes(
+        &self,
+        group_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodeSearchResult>, CoreError> {
+        if group_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "group_id must not be empty".to_string(),
+            ));
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+
+        let episodes = self.driver.list_episodes(group_id, 1000).await?;
+        let mut results: Vec<EpisodeSearchResult> = episodes
+            .into_iter()
+            .filter_map(|ep| {
+                if tokens.is_empty() {
+                    return Some(EpisodeSearchResult {
+                        episode: ep,
+                        score: 1.0,
+                    });
+                }
+                let hay = format!("{} {}", ep.name, ep.content).to_lowercase();
+                let hits = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+                if hits > 0 {
+                    Some(EpisodeSearchResult {
+                        episode: ep,
+                        score: hits as f32 / tokens.len() as f32,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.episode.valid_at.cmp(&a.episode.valid_at))
+                .then_with(|| a.episode.uuid.cmp(&b.episode.uuid))
+        });
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    /// Explicitly builds communities for `group_ids` using bounded label propagation.
+    ///
+    /// Caps sweeps at `config.community_max_sweeps` and logs a `tracing::warn!` if
+    /// label propagation does not converge within the sweep budget.
+    pub async fn build_communities(
+        &self,
+        group_ids: &[String],
+    ) -> Result<BuildCommunitiesResult, CoreError> {
+        let max_sweeps = self.config.community_max_sweeps.max(1);
+        let mut total_created = 0usize;
+        let mut total_sweeps = 0usize;
+        let mut all_converged = true;
+
+        for group_id in group_ids {
+            let entities = self.driver.list_entities(group_id, 10_000).await?;
+            if entities.is_empty() {
+                continue;
+            }
+            let entity_map: HashMap<Uuid, EntityNode> =
+                entities.iter().map(|e| (e.uuid, e.clone())).collect();
+
+            let mut adj: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            for entity in &entities {
+                let edges = self.driver.get_entity_edges(group_id, entity.uuid).await?;
+                for edge in edges {
+                    if edge.invalid_at.is_none() && edge.expired_at.is_none() {
+                        adj.entry(edge.source_node_uuid)
+                            .or_default()
+                            .push(edge.target_node_uuid);
+                        adj.entry(edge.target_node_uuid)
+                            .or_default()
+                            .push(edge.source_node_uuid);
+                    }
+                }
+            }
+
+            let mut labels: BTreeMap<Uuid, Uuid> =
+                entities.iter().map(|e| (e.uuid, e.uuid)).collect();
+            let mut converged = false;
+            let mut sweeps_run = 0usize;
+
+            for _ in 0..max_sweeps {
+                sweeps_run += 1;
+                let mut changed = false;
+                let keys: Vec<Uuid> = labels.keys().copied().collect();
+                for node_id in keys {
+                    let Some(neighbors) = adj.get(&node_id) else {
+                        continue;
+                    };
+                    if neighbors.is_empty() {
+                        continue;
+                    }
+                    let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
+                    for n in neighbors {
+                        if let Some(&lbl) = labels.get(n) {
+                            *counts.entry(lbl).or_insert(0) += 1;
+                        }
+                    }
+                    if let Some((&best_lbl, _)) = counts
+                        .iter()
+                        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                        && labels.get(&node_id) != Some(&best_lbl)
+                    {
+                        labels.insert(node_id, best_lbl);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    converged = true;
+                    break;
+                }
+            }
+
+            total_sweeps = total_sweeps.max(sweeps_run);
+            if !converged {
+                all_converged = false;
+                tracing::warn!(
+                    group_id = %group_id,
+                    max_sweeps,
+                    "community label propagation did not converge within sweep cap"
+                );
+            }
+
+            let mut grouped: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+            for (entity_id, comm_lbl) in labels {
+                grouped.entry(comm_lbl).or_default().push(entity_id);
+            }
+
+            let now = Utc::now();
+            for (idx, (_lbl, mut members)) in grouped.into_iter().enumerate() {
+                members.sort();
+                let member_names: Vec<String> = members
+                    .iter()
+                    .filter_map(|id| entity_map.get(id).map(|e| e.name.clone()))
+                    .collect();
+                let community = CommunityNode {
+                    uuid: Uuid::new_v4(),
+                    group_id: group_id.clone(),
+                    name: format!("Community-{}", idx + 1),
+                    summary: format!("Members: {}", member_names.join(", ")),
+                    member_entity_uuids: members,
+                    created_at: now,
+                };
+                self.driver.save_community(&community).await?;
+                total_created += 1;
+            }
+        }
+
+        Ok(BuildCommunitiesResult {
+            group_ids: group_ids.to_vec(),
+            communities_created: total_created,
+            sweeps: total_sweeps,
+            converged: all_converged,
+        })
+    }
+
+    /// Lists persisted [`CommunityNode`]s for `group_id`.
+    pub async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        self.driver.list_communities(group_id, limit).await
     }
 }

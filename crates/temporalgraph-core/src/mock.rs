@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::driver::{DriverCapabilities, GraphDriver};
 use crate::error::CoreError;
-use crate::types::{EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, Subgraph};
+use crate::types::{CommunityNode, EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, Subgraph};
 
 #[derive(Default, Serialize, Deserialize)]
 struct GroupStore {
@@ -16,6 +16,8 @@ struct GroupStore {
     entities: HashMap<Uuid, EntityNode>,
     episodic_edges: HashMap<Uuid, EpisodicEdge>,
     entity_edges: HashMap<Uuid, EntityEdge>,
+    #[serde(default)]
+    communities: HashMap<Uuid, CommunityNode>,
 }
 
 /// Deterministic in-memory [`GraphDriver`] implementation for testing and embedded use.
@@ -46,6 +48,7 @@ impl InMemoryGraphDriver {
                         entities: g.entities.clone(),
                         episodic_edges: g.episodic_edges.clone(),
                         entity_edges: g.entity_edges.clone(),
+                        communities: g.communities.clone(),
                     },
                 )
             })
@@ -65,6 +68,7 @@ impl InMemoryGraphDriver {
                     entities: v.entities,
                     episodic_edges: v.episodic_edges,
                     entity_edges: v.entity_edges,
+                    communities: v.communities,
                 },
             );
         }
@@ -85,6 +89,8 @@ struct GroupStoreSnapshot {
     entities: HashMap<Uuid, EntityNode>,
     episodic_edges: HashMap<Uuid, EpisodicEdge>,
     entity_edges: HashMap<Uuid, EntityEdge>,
+    #[serde(default)]
+    communities: HashMap<Uuid, CommunityNode>,
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -458,5 +464,76 @@ impl GraphDriver for InMemoryGraphDriver {
             edges,
             episodes,
         })
+    }
+
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError> {
+        let mut nodes: Vec<EntityNode> = self
+            .groups
+            .get(group_id)
+            .map(|g| g.entities.values().cloned().collect())
+            .unwrap_or_default();
+        nodes.sort_by_key(|n| n.uuid);
+        nodes.truncate(limit);
+        Ok(nodes)
+    }
+
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        let Some(mut group) = self.groups.get_mut(group_id) else {
+            return Ok(false);
+        };
+        let removed = group.episodes.remove(&uuid).is_some();
+        if removed {
+            group
+                .episodic_edges
+                .retain(|_, e| e.source_node_uuid != uuid);
+        }
+        Ok(removed)
+    }
+
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        let Some(mut group) = self.groups.get_mut(group_id) else {
+            return Ok(0);
+        };
+        let before = group.entity_edges.len();
+        group.entity_edges.retain(|_, e| e.name != edge_name);
+        Ok(before - group.entity_edges.len())
+    }
+
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.groups.remove(group_id);
+        Ok(())
+    }
+
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError> {
+        let mut group = self.groups.entry(community.group_id.clone()).or_default();
+        group.communities.insert(community.uuid, community.clone());
+        Ok(())
+    }
+
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        let mut comms: Vec<CommunityNode> = self
+            .groups
+            .get(group_id)
+            .map(|g| g.communities.values().cloned().collect())
+            .unwrap_or_default();
+        comms.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.uuid.cmp(&b.uuid))
+        });
+        comms.truncate(limit);
+        Ok(comms)
     }
 }

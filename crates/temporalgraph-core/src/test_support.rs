@@ -1936,6 +1936,260 @@ pub async fn run_episodic_temporal_suite<D: GraphDriver + 'static>(driver: Arc<D
     );
 }
 
+/// Comprehensive Graphiti Core 1.0 / MCP 2.0 parity suite covering:
+/// - `OntologySchema` parent-type hierarchies (`Employee` -> `Person`, `MANAGES` -> `RELATES_TO`)
+/// - Nested attribute round-tripping
+/// - Episode provenance (`get_episode_provenance`)
+/// - Update-by-`(uuid, group_id)` with embedding regeneration (`update_entity`, `update_entity_edge`, `update_episode`)
+/// - Idempotent single-episode delete, edge-type delete, and `group_id` purge without cross-tenant leakage
+/// - `search_nodes`, `search_episodes`, and `search_edges` parity
+/// - Explicit `build_communities` with bounded sweep cap and `group_id` isolation
+/// - Concurrency pacing (`EngineConfig` semaphores) under parallel `group_id` writes
+pub async fn run_core10_parity_suite<D: GraphDriver + 'static>(driver: Arc<D>) {
+    use crate::{EdgeTypeSpec, EngineConfig, EntityTypeSpec, OntologySchema};
+
+    driver.health_check().await.expect("health_check");
+    let run_id = Uuid::new_v4();
+    let group_a = format!("core10-a-{run_id}");
+    let group_b = format!("core10-b-{run_id}");
+
+    let ontology = OntologySchema {
+        entity_types: vec![
+            EntityTypeSpec {
+                name: "Person".to_string(),
+                parent_type: None,
+                description: "Human".to_string(),
+                required_attributes: vec![],
+            },
+            EntityTypeSpec {
+                name: "Employee".to_string(),
+                parent_type: Some("Person".to_string()),
+                description: "Company employee".to_string(),
+                required_attributes: vec![],
+            },
+        ],
+        edge_types: vec![
+            EdgeTypeSpec {
+                name: "RELATES_TO".to_string(),
+                parent_type: None,
+                description: "Base relation".to_string(),
+                source_types: vec![],
+                target_types: vec![],
+            },
+            EdgeTypeSpec {
+                name: "MANAGES".to_string(),
+                parent_type: Some("RELATES_TO".to_string()),
+                description: "Management relation".to_string(),
+                source_types: vec!["Employee".to_string()],
+                target_types: vec!["Employee".to_string()],
+            },
+        ],
+    };
+
+    let llm = Arc::new(ContractMockLlm::new(
+        driver.clone(),
+        vec![group_a.clone(), group_b.clone()],
+    ));
+    let engine = TemporalEngine::with_config(
+        driver.clone(),
+        llm,
+        EngineConfig {
+            max_concurrent_extractions: 2,
+            max_concurrent_embeddings: 2,
+            community_max_sweeps: 3,
+        },
+        Some(ontology),
+    );
+
+    // 1. Ingest episodes in group_a and group_b
+    let ep_a = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: Some("t1".to_string()),
+            group_id: group_a.clone(),
+            name: "org-setup".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | MANAGES | Bob | Alice manages Bob".to_string(),
+            reference_time: dt(2024, 1, 10),
+        })
+        .await
+        .expect("ingest group_a");
+
+    let ep_b = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: Some("t2".to_string()),
+            group_id: group_b.clone(),
+            name: "org-b".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | MANAGES | Carol | Alice manages Carol".to_string(),
+            reference_time: dt(2024, 1, 12),
+        })
+        .await
+        .expect("ingest group_b");
+    assert_eq!(ep_b.edges_created, 1);
+
+    // 2. Provenance lineage
+    let (prov_ep, prov_edges) = engine
+        .get_episode_provenance(&group_a, ep_a.episode_uuid)
+        .await
+        .expect("get_episode_provenance");
+    assert_eq!(prov_ep.expect("episode exists").uuid, ep_a.episode_uuid);
+    assert_eq!(prov_edges.len(), 1);
+    let edge_uuid = prov_edges[0].uuid;
+
+    // 3. Update entity with subtype label + nested attributes -> embedding regenerated
+    let alice = driver
+        .find_entity_by_name(&group_a, "Alice")
+        .await
+        .expect("find Alice")
+        .expect("Alice exists");
+    let updated_alice = engine
+        .update_entity(
+            &group_a,
+            alice.uuid,
+            Some("Alice Updated".to_string()),
+            Some(vec!["Employee".to_string()]),
+            Some("Staff manager".to_string()),
+            Some(serde_json::json!({"nested": {"dept": "eng", "tags": ["lead", "rust"]}})),
+        )
+        .await
+        .expect("update_entity");
+    assert_eq!(updated_alice.name, "Alice Updated");
+    assert!(updated_alice.name_embedding.is_some());
+    assert_eq!(updated_alice.attributes["nested"]["dept"], "eng");
+
+    // 4. Ontology parent-type filtering: search_nodes("Person") matches "Employee"
+    let node_hits = engine
+        .search_nodes(&group_a, "Alice", &["Person".to_string()], 10)
+        .await
+        .expect("search_nodes");
+    assert_eq!(node_hits.len(), 1);
+    assert_eq!(node_hits[0].entity.uuid, alice.uuid);
+
+    // search_edges("RELATES_TO") matches "MANAGES"
+    let mut edge_q = SearchQuery::new(&group_a, "manages");
+    edge_q.edge_names = vec!["RELATES_TO".to_string()];
+    let edge_hits = engine.search_edges(edge_q).await.expect("search_edges");
+    assert_eq!(edge_hits.len(), 1);
+
+    // search_episodes
+    let ep_hits = engine
+        .search_episodes(&group_a, "org-setup", 10)
+        .await
+        .expect("search_episodes");
+    assert_eq!(ep_hits.len(), 1);
+
+    // 5. Update episode & edge fact -> fact_embedding regenerated
+    let upd_ep = engine
+        .update_episode(
+            &group_a,
+            ep_a.episode_uuid,
+            Some("org-setup-v2".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("update_episode");
+    assert_eq!(upd_ep.name, "org-setup-v2");
+
+    let upd_edge = engine
+        .update_entity_edge(
+            &group_a,
+            edge_uuid,
+            None,
+            Some("Alice Updated manages Bob at Acme".to_string()),
+            None,
+        )
+        .await
+        .expect("update_entity_edge");
+    assert_eq!(upd_edge.fact, "Alice Updated manages Bob at Acme");
+    assert!(upd_edge.fact_embedding.is_some());
+
+    // 6. Explicit build_communities & group_id isolation
+    let comm_res = engine
+        .build_communities(std::slice::from_ref(&group_a))
+        .await
+        .expect("build_communities");
+    assert!(comm_res.communities_created >= 1);
+    assert!(comm_res.sweeps <= 3);
+    assert!(
+        !engine
+            .list_communities(&group_a, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .list_communities(&group_b, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Deletes in group_a never touch group_b, and repeat delete_episode is idempotent
+    assert!(
+        engine
+            .delete_episode(&group_a, ep_a.episode_uuid)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .delete_episode(&group_a, ep_a.episode_uuid)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        engine
+            .delete_entity_edges_by_type(&group_a, "MANAGES")
+            .await
+            .expect("delete_entity_edges_by_type"),
+        1
+    );
+    engine.delete_group(&group_a).await.expect("delete_group");
+    assert!(driver.list_entities(&group_a, 10).await.unwrap().is_empty());
+
+    // group_b untouched
+    assert!(
+        driver
+            .find_entity_by_name(&group_b, "Carol")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 8. Concurrency pacing under parallel group_id writes (no deadlock)
+    let engine = Arc::new(engine);
+    let mut handles = Vec::new();
+    for i in 0..4usize {
+        let eng = engine.clone();
+        let gid = format!("core10-conc-{i}-{run_id}");
+        handles.push(tokio::spawn(async move {
+            let res = eng
+                .ingest_episode(EpisodeInput {
+                    uuid: None,
+                    tenant_id: None,
+                    group_id: gid,
+                    name: format!("c-{i}"),
+                    source: EpisodeSource::Text,
+                    source_description: "conc".to_string(),
+                    content: format!("U{i} | KNOWS | V{i} | U{i} knows V{i}"),
+                    reference_time: dt(2024, 2, 1),
+                })
+                .await
+                .expect("paced concurrent ingest");
+            assert_eq!(res.edges_created, 1);
+        }));
+    }
+    for h in handles {
+        h.await.expect("paced task must not panic");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1949,6 +2203,7 @@ mod tests {
         run_edge_case_contract_suite(driver.clone()).await;
         run_capability_honesty_suite(driver.clone()).await;
         run_graphiti_feature_suite(driver.clone()).await;
-        run_differential_parity_suite(driver).await;
+        run_differential_parity_suite(driver.clone()).await;
+        run_core10_parity_suite(driver).await;
     }
 }

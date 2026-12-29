@@ -14,16 +14,19 @@ pub mod engine;
 pub mod error;
 pub mod llm;
 pub mod mock;
+pub mod ontology;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod types;
 
 pub use driver::{DriverCapabilities, GraphDriver};
-pub use engine::TemporalEngine;
+pub use engine::{EngineConfig, TemporalEngine};
 pub use error::CoreError;
 pub use llm::{ContradictionDecision, ExtractedEdge, ExtractedEntity, ExtractionResult, LlmClient};
 pub use mock::InMemoryGraphDriver;
+pub use ontology::{EdgeTypeSpec, EntityTypeSpec, OntologySchema};
 pub use types::{
-    EntityEdge, EntityNode, EpisodeInput, EpisodeSource, EpisodicEdge, EpisodicNode, IngestResult,
-    ScopeKey, ScoredFact, SearchQuery, Subgraph,
+    BuildCommunitiesResult, CommunityNode, EntityEdge, EntityNode, EpisodeInput,
+    EpisodeSearchResult, EpisodeSource, EpisodicEdge, EpisodicNode, IngestResult, NodeSearchResult,
+    ScopeKey, ScoredFact, SearchPreset, SearchQuery, Subgraph,
 };

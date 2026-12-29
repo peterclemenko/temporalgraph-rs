@@ -270,6 +270,9 @@ pub struct SearchQuery {
     /// Optional filter restricting results to edges with one of these relation names.
     #[serde(default)]
     pub edge_names: Vec<String>,
+    /// Optional entity label filter (expanded via `OntologySchema` when configured).
+    #[serde(default)]
+    pub entity_labels: Vec<String>,
     /// When `true`, includes invalidated/expired facts.
     #[serde(default)]
     pub include_invalid: bool,
@@ -291,6 +294,7 @@ impl SearchQuery {
             tx_as_of: None,
             center_node_uuid: None,
             edge_names: Vec::new(),
+            entity_labels: Vec::new(),
             include_invalid: false,
             rrf_k: None,
         }
@@ -335,6 +339,67 @@ pub struct Subgraph {
     /// Episodes referenced by the subgraph's edges.
     #[serde(default)]
     pub episodes: Vec<EpisodicNode>,
+}
+
+/// Community node produced by explicit `build_communities` label propagation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CommunityNode {
+    /// Unique identifier for this community.
+    pub uuid: Uuid,
+    /// Explicit graph group / namespace identifier.
+    pub group_id: String,
+    /// Human-readable community name.
+    pub name: String,
+    /// Collated summary of member entities and facts.
+    pub summary: String,
+    /// UUIDs of member [`EntityNode`]s.
+    #[serde(default)]
+    pub member_entity_uuids: Vec<Uuid>,
+    /// Timestamp when the community was built.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Result returned by [`crate::TemporalEngine::build_communities`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BuildCommunitiesResult {
+    /// Groups processed.
+    pub group_ids: Vec<String>,
+    /// Total communities created or updated.
+    pub communities_created: usize,
+    /// Number of label-propagation sweeps executed.
+    pub sweeps: usize,
+    /// Whether label propagation converged before hitting the sweep cap.
+    pub converged: bool,
+}
+
+/// Target preset for unified search queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPreset {
+    /// Search entity fact edges (default).
+    Edges,
+    /// Search entity nodes.
+    Nodes,
+    /// Search episodic records.
+    Episodes,
+}
+
+/// Ranked entity node returned by [`crate::TemporalEngine::search_nodes`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeSearchResult {
+    /// Matched entity node.
+    pub entity: EntityNode,
+    /// Relevance score.
+    pub score: f32,
+}
+
+/// Ranked episode returned by [`crate::TemporalEngine::search_episodes`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EpisodeSearchResult {
+    /// Matched episode node.
+    pub episode: EpisodicNode,
+    /// Relevance score.
+    pub score: f32,
 }
 
 /// Result of ingesting an episode into [`crate::TemporalEngine`].

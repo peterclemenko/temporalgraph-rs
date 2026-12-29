@@ -19,12 +19,20 @@ pub const GROUP_ID_HEADER: &str = "x-group-id";
 pub enum EventKind {
     #[serde(rename = "episode.ingested")]
     EpisodeIngested,
+    #[serde(rename = "episode.deleted")]
+    EpisodeDeleted,
     #[serde(rename = "entity.upserted")]
     EntityUpserted,
+    #[serde(rename = "entity.updated")]
+    EntityUpdated,
     #[serde(rename = "edge.invalidated")]
     EdgeInvalidated,
+    #[serde(rename = "edge.updated")]
+    EdgeUpdated,
     #[serde(rename = "fact.expired")]
     FactExpired,
+    #[serde(rename = "community.built")]
+    CommunityBuilt,
 }
 
 impl EventKind {
@@ -32,9 +40,13 @@ impl EventKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             EventKind::EpisodeIngested => "episode.ingested",
+            EventKind::EpisodeDeleted => "episode.deleted",
             EventKind::EntityUpserted => "entity.upserted",
+            EventKind::EntityUpdated => "entity.updated",
             EventKind::EdgeInvalidated => "edge.invalidated",
+            EventKind::EdgeUpdated => "edge.updated",
             EventKind::FactExpired => "fact.expired",
+            EventKind::CommunityBuilt => "community.built",
         }
     }
 }

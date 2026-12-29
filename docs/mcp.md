@@ -54,6 +54,34 @@ All tools require an explicit `group_id` parameter to enforce tenant/namespace i
    - **Inputs**: `group_id` (string, required), `center_node_uuid` (UUID string, required), `max_hops` (optional integer, defaults to `1`; `0` = center only, `>= 1` clamped to `1..=8`), `as_of` (optional RFC 3339).
    - **Output**: JSON `Subgraph` (`group_id`, `nodes`, `edges`, `episodes`).
 
+6. **`memory_search_nodes`**
+   - **Inputs**: `group_id` (string, required), `query` (string, required), `labels` (optional string array; expanded via `OntologySchema`), `limit` (optional integer, defaults to `10`).
+   - **Output**: JSON array of `NodeSearchResult`.
+
+7. **`memory_search_episodes`**
+   - **Inputs**: `group_id` (string, required), `query` (string, required), `limit` (optional integer, defaults to `10`).
+   - **Output**: JSON array of `EpisodeSearchResult`.
+
+8. **`memory_build_communities`**
+   - **Inputs**: `group_ids` (string array, required).
+   - **Output**: JSON `BuildCommunitiesResult` (`group_ids`, `communities_created`, `sweeps`, `converged`).
+
+9. **`memory_update_entity`**
+   - **Inputs**: `group_id` (string, required), `entity_uuid` (UUID string, required), `name`, `labels`, `summary`, `attributes` (all optional; regenerates `name_embedding` when `name` changes).
+   - **Output**: JSON `EntityNode`.
+
+10. **`memory_update_edge`**
+    - **Inputs**: `group_id` (string, required), `edge_uuid` (UUID string, required), `name`, `fact`, `attributes` (all optional; regenerates `fact_embedding` when `fact` changes).
+    - **Output**: JSON `EntityEdge`.
+
+11. **`memory_delete_episode`**
+    - **Inputs**: `group_id` (string, required), `episode_uuid` (UUID string, required).
+    - **Output**: JSON `{ "deleted": true|false, "episode_uuid": "..." }`.
+
+12. **`memory_delete_group`**
+    - **Inputs**: `group_id` (string, required).
+    - **Output**: JSON `{ "deleted": true, "group_id": "..." }`.
+
 ## Read-Only MCP Resources
 
 - `temporalgraph://{group_id}/episodes` — lists recent episodes in `group_id`.

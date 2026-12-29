@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
     ContradictionDecision, EntityEdge, EntityNode, EpisodicNode, ExtractedEdge, ExtractionResult,
+    OntologySchema,
 };
 
 use crate::error::LlmError;
@@ -45,16 +46,41 @@ pub trait LlmExtractor: Send + Sync {
     where
         T: DeserializeOwned + JsonSchema + Send;
 
-    /// Extracts entities and fact edges from an [`EpisodicNode`].
+    /// Extracts entities and fact edges from an [`EpisodicNode`], anchoring relative
+    /// temporal expressions (e.g., `"next week"`, `"last quarter"`) to `episode.valid_at`.
     async fn extract_episode(
         &self,
         episode: &EpisodicNode,
         existing_entities: &[EntityNode],
     ) -> Result<LlmResponse<ExtractionResult>, LlmError> {
+        self.extract_episode_with_ontology(episode, existing_entities, None)
+            .await
+    }
+
+    /// Extracts entities and fact edges from an [`EpisodicNode`] using an optional
+    /// [`OntologySchema`] and deterministic relative temporal resolution anchored to
+    /// `episode.valid_at`.
+    async fn extract_episode_with_ontology(
+        &self,
+        episode: &EpisodicNode,
+        existing_entities: &[EntityNode],
+        ontology: Option<&OntologySchema>,
+    ) -> Result<LlmResponse<ExtractionResult>, LlmError> {
         let known_names: Vec<&str> = existing_entities.iter().map(|e| e.name.as_str()).collect();
-        let system_prompt = "You are a bi-temporal knowledge graph extraction engine. \
-            Extract canonical entities and factual edges from the episode. \
-            Respond strictly with JSON matching the provided schema.";
+        let ontology_hint = ontology
+            .map(OntologySchema::to_prompt_instructions)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n\n{s}"))
+            .unwrap_or_default();
+        let system_prompt = format!(
+            "You are a bi-temporal knowledge graph extraction engine. \
+             Extract canonical entities and factual edges from the episode. \
+             Resolve all relative temporal expressions (such as 'yesterday', 'next week', \
+             'last quarter', 'in two days') deterministically to ISO-8601 RFC 3339 timestamps \
+             anchored to reference_time ({}). \
+             Respond strictly with JSON matching the provided schema.{ontology_hint}",
+            episode.valid_at.to_rfc3339()
+        );
         let user_prompt = serde_json::json!({
             "episode_name": episode.name,
             "source": episode.source,
@@ -65,7 +91,7 @@ pub trait LlmExtractor: Send + Sync {
         })
         .to_string();
 
-        self.extract_structured(system_prompt, &user_prompt, "extraction_result")
+        self.extract_structured(&system_prompt, &user_prompt, "extraction_result")
             .await
     }
 

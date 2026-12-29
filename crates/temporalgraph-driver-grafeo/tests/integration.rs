@@ -6,8 +6,9 @@ use std::sync::Arc;
 use temporalgraph_core::GraphDriver;
 use temporalgraph_core::test_support::{
     ContractMockLlm, run_capability_honesty_suite, run_concurrency_contract_suite,
-    run_differential_parity_suite, run_driver_contract_suite, run_edge_case_contract_suite,
-    run_episodic_temporal_suite, run_graphiti_feature_suite, run_persistence_reopen_suite,
+    run_core10_parity_suite, run_differential_parity_suite, run_driver_contract_suite,
+    run_edge_case_contract_suite, run_episodic_temporal_suite, run_graphiti_feature_suite,
+    run_persistence_reopen_suite,
 };
 use temporalgraph_driver_grafeo::{GrafeoConfig, GrafeoDriver};
 use uuid::Uuid;
@@ -187,4 +188,101 @@ async fn grafeo_episodic_temporal_suite() {
     let res_tx = engine2.search(q_tx).await.expect("tx_as_of after reopen");
     assert_eq!(res_tx.len(), 1);
     assert_eq!(res_tx[0].edge.fact, "Alice works at Acme");
+}
+
+#[tokio::test]
+async fn grafeo_core10_parity_suite() {
+    use chrono::{TimeZone, Utc};
+    use temporalgraph_core::{EpisodeInput, EpisodeSource, TemporalEngine};
+
+    let guard = TempDirGuard::new("core10");
+    let dir = guard.path();
+
+    let driver = open_grafeo(dir.clone());
+    run_core10_parity_suite(driver.clone()).await;
+
+    // Verify updated entity/edge, deleted episode, and communities survive drop + reopen
+    let group_id = format!("grafeo-core10-reopen-{}", Uuid::new_v4());
+    let ep_del_id = Uuid::new_v4();
+    let entity_id;
+    let edge_id;
+    {
+        let llm = Arc::new(ContractMockLlm::new(driver.clone(), vec![group_id.clone()]));
+        let engine = TemporalEngine::new(driver.clone(), llm);
+        let res = engine
+            .ingest_episode(EpisodeInput {
+                uuid: Some(ep_del_id),
+                tenant_id: None,
+                group_id: group_id.clone(),
+                name: "ep-reopen".to_string(),
+                source: EpisodeSource::Message,
+                source_description: "test".to_string(),
+                content: "Alice | MANAGES | Bob | Alice manages Bob".to_string(),
+                reference_time: Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.edges_created, 1);
+
+        let alice = driver
+            .find_entity_by_name(&group_id, "Alice")
+            .await
+            .unwrap()
+            .unwrap();
+        entity_id = alice.uuid;
+        edge_id = driver.get_entity_edges(&group_id, entity_id).await.unwrap()[0].uuid;
+
+        engine
+            .update_entity(
+                &group_id,
+                entity_id,
+                Some("Alice Reopened".to_string()),
+                Some(vec!["Employee".to_string()]),
+                Some("Updated summary".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .update_entity_edge(
+                &group_id,
+                edge_id,
+                None,
+                Some("Alice Reopened manages Bob".to_string()),
+                None,
+            )
+            .await
+            .unwrap();
+        engine
+            .build_communities(std::slice::from_ref(&group_id))
+            .await
+            .unwrap();
+        assert!(engine.delete_episode(&group_id, ep_del_id).await.unwrap());
+
+        drop(engine);
+        drop(driver);
+    }
+
+    let reopened = open_grafeo(dir);
+    assert!(
+        reopened
+            .get_episode(&group_id, ep_del_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ent = reopened
+        .get_entity(&group_id, entity_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ent.name, "Alice Reopened");
+    let edg = reopened
+        .get_entity_edge(&group_id, edge_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(edg.fact, "Alice Reopened manages Bob");
+    let comms = reopened.list_communities(&group_id, 10).await.unwrap();
+    assert!(!comms.is_empty());
 }

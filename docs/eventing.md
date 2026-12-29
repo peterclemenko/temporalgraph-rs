@@ -69,9 +69,13 @@ events: (
 
 Defined `EventKind` values:
 - `"episode.ingested"` (`EventKind::EpisodeIngested`)
+- `"episode.deleted"` (`EventKind::EpisodeDeleted`)
 - `"entity.upserted"` (`EventKind::EntityUpserted`)
+- `"entity.updated"` (`EventKind::EntityUpdated`)
 - `"edge.invalidated"` (`EventKind::EdgeInvalidated`)
+- `"edge.updated"` (`EventKind::EdgeUpdated`)
 - `"fact.expired"` (`EventKind::FactExpired`)
+- `"community.built"` (`EventKind::CommunityBuilt`)
 
 Example `OutboundEvent` JSON envelope:
 

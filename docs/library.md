@@ -163,6 +163,102 @@ if let Some(hit) = current.first() {
 }
 ```
 
+## Ontologies, Concurrency Pacing, Updates/Deletes, Search Presets & Communities
+
+```rust
+use temporalgraph_core::{
+    EdgeTypeSpec, EngineConfig, EntityTypeSpec, OntologySchema, SearchQuery,
+};
+
+// 1. Declarative RON-friendly ontology with parent-type hierarchies
+let ontology = OntologySchema {
+    entity_types: vec![
+        EntityTypeSpec {
+            name: "Person".to_string(),
+            parent_type: None,
+            description: "Human".to_string(),
+            required_attributes: vec![],
+        },
+        EntityTypeSpec {
+            name: "Employee".to_string(),
+            parent_type: Some("Person".to_string()),
+            description: "Employed person".to_string(),
+            required_attributes: vec![],
+        },
+    ],
+    edge_types: vec![
+        EdgeTypeSpec {
+            name: "RELATES_TO".to_string(),
+            parent_type: None,
+            description: "Base relation".to_string(),
+            source_types: vec![],
+            target_types: vec![],
+        },
+        EdgeTypeSpec {
+            name: "MANAGES".to_string(),
+            parent_type: Some("RELATES_TO".to_string()),
+            description: "Management relation".to_string(),
+            source_types: vec!["Employee".to_string()],
+            target_types: vec!["Employee".to_string()],
+        },
+    ],
+};
+
+// 2. Configure TemporalEngine with semaphore pacing & ontology
+let engine = TemporalEngine::with_config(
+    driver.clone(),
+    llm,
+    EngineConfig {
+        max_concurrent_extractions: 4,
+        max_concurrent_embeddings: 8,
+        community_max_sweeps: 10,
+    },
+    Some(ontology),
+);
+
+// 3. Episode provenance (Episode -> EntityEdge lineage)
+let (episode_opt, extracted_edges) = engine
+    .get_episode_provenance(group_id, ep_uuid)
+    .await?;
+
+// 4. Dedicated search surfaces (expand parent types like "Person" -> "Employee")
+let node_hits = engine
+    .search_nodes(group_id, "Alice", &["Person".to_string()], 10)
+    .await?;
+let ep_hits = engine.search_episodes(group_id, "hire-alice", 10).await?;
+let mut edge_q = SearchQuery::new(group_id, "manages");
+edge_q.edge_names = vec!["RELATES_TO".to_string()];
+let edge_hits = engine.search_edges(edge_q).await?;
+
+// 5. Update by (uuid, group_id) — regenerates embeddings when name or fact changes
+if let Some(hit) = node_hits.first() {
+    engine
+        .update_entity(
+            group_id,
+            hit.entity.uuid,
+            Some("Alice Smith".to_string()),
+            Some(vec!["Employee".to_string()]),
+            Some("Staff Manager".to_string()),
+            Some(serde_json::json!({"nested": {"dept": "eng"}})),
+        )
+        .await?;
+}
+
+// 6. Explicit communities (separate build step using bounded label propagation)
+let comm_res = engine
+    .build_communities(&[group_id.to_string()])
+    .await?;
+let communities = engine.list_communities(group_id, 20).await?;
+
+// 7. Scoped deletes / purge
+let deleted_ep = engine.delete_episode(group_id, ep_uuid).await?;
+let deleted_edges = engine.delete_entity_edges_by_type(group_id, "MANAGES").await?;
+engine.delete_group(group_id).await?;
+```
+
+> [!NOTE]
+> `TemporalEngine::build_communities` is never run implicitly during `ingest_episode`; it caps label-propagation sweeps at `EngineConfig::community_max_sweeps` and emits a `tracing::warn!` if non-convergent.
+
 ## `DriverCapabilities` Matrix
 
 Every driver reports its runtime capabilities via `driver.capabilities()`:

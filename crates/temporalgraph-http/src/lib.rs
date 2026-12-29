@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,65 @@ pub struct NeighborsRequest {
     pub as_of: Option<DateTime<Utc>>,
 }
 
+/// Request body for `PUT /v1/groups/{group_id}/episodes/{uuid}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateEpisodeRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub reference_time: Option<DateTime<Utc>>,
+}
+
+/// Request body for `PUT /v1/groups/{group_id}/entities/{uuid}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateEntityRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub attributes: Option<serde_json::Value>,
+}
+
+/// Request body for `PUT /v1/groups/{group_id}/edges/{uuid}`.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateEdgeRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub fact: Option<String>,
+    #[serde(default)]
+    pub attributes: Option<serde_json::Value>,
+}
+
+/// Query parameters for `DELETE /v1/groups/{group_id}/edges`.
+#[derive(Debug, Deserialize)]
+pub struct DeleteEdgesQuery {
+    pub edge_name: String,
+}
+
+/// Request body for `POST /v1/groups/{group_id}/search/nodes`.
+#[derive(Debug, Deserialize)]
+pub struct SearchNodesRequest {
+    pub query: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Request body for `POST /v1/groups/{group_id}/search/episodes`.
+#[derive(Debug, Deserialize)]
+pub struct SearchEpisodesRequest {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// Builds an Axum [`Router`] with default [`HttpConfig`].
 pub fn router<D: GraphDriver + 'static, L: LlmClient + 'static>(
     engine: Arc<TemporalEngine<D, L>>,
@@ -222,17 +281,50 @@ pub fn router_with_config<D: GraphDriver + 'static, L: LlmClient + 'static>(
     Router::new()
         .route("/healthz", get(healthz::<D, L>))
         .route("/capabilities", get(capabilities::<D, L>))
+        .route("/v1/groups/{group_id}", delete(delete_group::<D, L>))
         .route("/v1/groups/{group_id}/episodes", post(add_episode::<D, L>))
+        .route(
+            "/v1/groups/{group_id}/episodes/{uuid}",
+            put(update_episode::<D, L>).delete(delete_episode::<D, L>),
+        )
         .route("/v1/groups/{group_id}/search", post(search_facts::<D, L>))
+        .route(
+            "/v1/groups/{group_id}/search/nodes",
+            post(search_nodes::<D, L>),
+        )
+        .route(
+            "/v1/groups/{group_id}/search/episodes",
+            post(search_episodes::<D, L>),
+        )
+        .route(
+            "/v1/groups/{group_id}/entities/{uuid}",
+            put(update_entity::<D, L>),
+        )
         .route(
             "/v1/groups/{group_id}/entities/{uuid}/history",
             get(entity_history::<D, L>),
+        )
+        .route(
+            "/v1/groups/{group_id}/edges",
+            delete(delete_edges_by_type::<D, L>),
+        )
+        .route(
+            "/v1/groups/{group_id}/edges/{uuid}",
+            put(update_edge::<D, L>),
         )
         .route(
             "/v1/groups/{group_id}/edges/{uuid}/invalidate",
             post(invalidate_edge::<D, L>),
         )
         .route("/v1/groups/{group_id}/neighbors", post(neighbors::<D, L>))
+        .route(
+            "/v1/groups/{group_id}/communities/build",
+            post(build_communities::<D, L>),
+        )
+        .route(
+            "/v1/groups/{group_id}/communities",
+            get(list_communities::<D, L>),
+        )
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .layer(TimeoutLayer::with_status_code(
@@ -401,4 +493,129 @@ async fn neighbors<D: GraphDriver + 'static, L: LlmClient + 'static>(
         )
         .await?;
     Ok((StatusCode::OK, Json(subgraph)))
+}
+
+async fn update_episode<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path((group_id, uuid)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateEpisodeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let ep = engine
+        .update_episode(
+            &group_id,
+            uuid,
+            body.name,
+            body.content,
+            body.reference_time,
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(ep)))
+}
+
+async fn delete_episode<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path((group_id, uuid)): Path<(String, Uuid)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let deleted = engine.delete_episode(&group_id, uuid).await?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": deleted, "uuid": uuid })),
+    ))
+}
+
+async fn update_entity<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path((group_id, uuid)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateEntityRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let entity = engine
+        .update_entity(
+            &group_id,
+            uuid,
+            body.name,
+            body.labels,
+            body.summary,
+            body.attributes,
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(entity)))
+}
+
+async fn update_edge<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path((group_id, uuid)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateEdgeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let edge = engine
+        .update_entity_edge(&group_id, uuid, body.name, body.fact, body.attributes)
+        .await?;
+    Ok((StatusCode::OK, Json(edge)))
+}
+
+async fn delete_edges_by_type<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+    Query(params): Query<DeleteEdgesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let deleted = engine
+        .delete_entity_edges_by_type(&group_id, &params.edge_name)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": deleted, "edge_name": params.edge_name })),
+    ))
+}
+
+async fn delete_group<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    engine.delete_group(&group_id).await?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "deleted": true, "group_id": group_id })),
+    ))
+}
+
+async fn search_nodes<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+    Json(body): Json<SearchNodesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let nodes = engine
+        .search_nodes(
+            &group_id,
+            &body.query,
+            &body.labels,
+            body.limit.unwrap_or(10),
+        )
+        .await?;
+    Ok((StatusCode::OK, Json(nodes)))
+}
+
+async fn search_episodes<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+    Json(body): Json<SearchEpisodesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let eps = engine
+        .search_episodes(&group_id, &body.query, body.limit.unwrap_or(10))
+        .await?;
+    Ok((StatusCode::OK, Json(eps)))
+}
+
+async fn build_communities<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = engine.build_communities(&[group_id]).await?;
+    Ok((StatusCode::OK, Json(res)))
+}
+
+async fn list_communities<D: GraphDriver + 'static, L: LlmClient + 'static>(
+    State(engine): State<Arc<TemporalEngine<D, L>>>,
+    Path(group_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let comms = engine.list_communities(&group_id, 100).await?;
+    Ok((StatusCode::OK, Json(comms)))
 }

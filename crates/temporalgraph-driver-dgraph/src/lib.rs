@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
-    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource, EpisodicEdge,
-    EpisodicNode, GraphDriver, Subgraph,
+    CommunityNode, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource,
+    EpisodicEdge, EpisodicNode, GraphDriver, Subgraph,
 };
 use tonic::client::Grpc;
 use tonic::transport::{Channel, Endpoint};
@@ -198,9 +198,7 @@ impl DgraphDriver {
         unreachable!("dql_upsert loop always returns")
     }
 
-    /// Deletes all Dgraph nodes belonging to `group_id` via a DQL delete mutation
-    /// (intended for deterministic test cleanup).
-    pub async fn cleanup_group(&self, group_id: &str) -> Result<(), CoreError> {
+    fn all_tg_del_nquads() -> Vec<u8> {
         const PREDICATES: &[&str] = &[
             "tg_kind",
             "tg_group_id",
@@ -225,18 +223,19 @@ impl DgraphDriver {
             "tg_expired_at",
             "tg_embedding_json",
         ];
-        let lookup = r#"query q($group_id: string) {
-            items(func: eq(tg_group_id, $group_id)) {
-                u as uid
-            }
-        }"#;
-        let del_nquads: Vec<u8> = PREDICATES
+        PREDICATES
             .iter()
             .map(|p| format!("<uid(u)> <{p}> * .\n"))
             .collect::<String>()
-            .into_bytes();
-        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
+            .into_bytes()
+    }
 
+    async fn dql_delete_with_retry(
+        &self,
+        lookup: &str,
+        vars: HashMap<String, String>,
+        del_nquads: Vec<u8>,
+    ) -> Result<(), CoreError> {
         for attempt in 0..8 {
             let mut grpc = Grpc::new(self.channel.clone());
             grpc.ready()
@@ -268,13 +267,24 @@ impl DgraphDriver {
                             .await;
                         continue;
                     }
-                    return Err(CoreError::Driver(format!(
-                        "dgraph cleanup_group error: {e}"
-                    )));
+                    return Err(CoreError::Driver(format!("dgraph delete error: {e}")));
                 }
             }
         }
-        unreachable!("cleanup_group loop always returns")
+        unreachable!("dql_delete_with_retry loop always returns")
+    }
+
+    /// Deletes all Dgraph nodes belonging to `group_id` via a DQL delete mutation
+    /// (intended for deterministic test cleanup).
+    pub async fn cleanup_group(&self, group_id: &str) -> Result<(), CoreError> {
+        let lookup = r#"query q($group_id: string) {
+            items(func: eq(tg_group_id, $group_id)) {
+                u as uid
+            }
+        }"#;
+        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
+        self.dql_delete_with_retry(lookup, vars, Self::all_tg_del_nquads())
+            .await
     }
 }
 
@@ -869,6 +879,164 @@ impl GraphDriver for DgraphDriver {
             edges: edges_map.into_values().collect(),
             episodes: Vec::new(),
         })
+    }
+
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError> {
+        let dql = r#"query q($group_id: string) {
+            items(func: eq(tg_group_id, $group_id)) @filter(eq(tg_kind, "entity")) {
+                tg_group_id tg_uuid tg_name tg_labels tg_summary tg_attributes
+                tg_valid_at tg_invalid_at tg_created_at tg_expired_at tg_embedding_json
+            }
+        }"#;
+        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
+        let res = self.dql_query(dql, vars).await?;
+        let Some(arr) = res["items"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut nodes: Vec<EntityNode> = arr
+            .iter()
+            .map(json_to_entity)
+            .collect::<Result<Vec<_>, _>>()?;
+        nodes.sort_by_key(|n| n.uuid);
+        nodes.truncate(limit);
+        Ok(nodes)
+    }
+
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        let dql = r#"query q($group_id: string, $uuid: string) {
+            items(func: eq(tg_uuid, $uuid)) @filter(eq(tg_group_id, $group_id) AND eq(tg_kind, "episode")) {
+                uid
+            }
+        }"#;
+        let vars = HashMap::from([
+            ("$group_id".to_string(), group_id.to_string()),
+            ("$uuid".to_string(), uuid.to_string()),
+        ]);
+        let res = self.dql_query(dql, vars).await?;
+        let Some(arr) = res["items"].as_array() else {
+            return Ok(false);
+        };
+        if arr.is_empty() {
+            return Ok(false);
+        }
+        let lookup = r#"query q($group_id: string, $uuid: string) {
+            items(func: eq(tg_uuid, $uuid)) @filter(eq(tg_group_id, $group_id) AND eq(tg_kind, "episode")) {
+                u as uid
+            }
+        }"#;
+        let del_nquads = Self::all_tg_del_nquads();
+        let vars2 = HashMap::from([
+            ("$group_id".to_string(), group_id.to_string()),
+            ("$uuid".to_string(), uuid.to_string()),
+        ]);
+        self.dql_delete_with_retry(lookup, vars2, del_nquads)
+            .await?;
+        Ok(true)
+    }
+
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        let dql = r#"query q($group_id: string, $edge_name: string) {
+            items(func: eq(tg_group_id, $group_id)) @filter(eq(tg_kind, "entity_edge") AND eq(tg_edge_name, $edge_name)) {
+                uid
+            }
+        }"#;
+        let vars = HashMap::from([
+            ("$group_id".to_string(), group_id.to_string()),
+            ("$edge_name".to_string(), edge_name.to_string()),
+        ]);
+        let res = self.dql_query(dql, vars.clone()).await?;
+        let count = res["items"].as_array().map_or(0, Vec::len);
+        if count == 0 {
+            return Ok(0);
+        }
+        let lookup = r#"query q($group_id: string, $edge_name: string) {
+            items(func: eq(tg_group_id, $group_id)) @filter(eq(tg_kind, "entity_edge") AND eq(tg_edge_name, $edge_name)) {
+                u as uid
+            }
+        }"#;
+        self.dql_delete_with_retry(lookup, vars, Self::all_tg_del_nquads())
+            .await?;
+        Ok(count)
+    }
+
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.cleanup_group(group_id).await
+    }
+
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError> {
+        let lookup = r#"query q($group_id: string, $uuid: string) {
+            existing(func: eq(tg_uuid, $uuid)) @filter(eq(tg_group_id, $group_id) AND eq(tg_kind, "community")) {
+                u as uid
+            }
+        }"#;
+        let vars = HashMap::from([
+            ("$group_id".to_string(), community.group_id.clone()),
+            ("$uuid".to_string(), community.uuid.to_string()),
+        ]);
+        let obj = serde_json::json!({
+            "uid": "uid(u)",
+            "tg_kind": "community",
+            "tg_group_id": community.group_id,
+            "tg_uuid": community.uuid.to_string(),
+            "tg_name": community.name,
+            "tg_summary": community.summary,
+            "tg_entity_edges": community.member_entity_uuids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "tg_created_at": community.created_at.to_rfc3339(),
+        });
+        self.dql_upsert(lookup, vars, "", obj).await
+    }
+
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        let dql = r#"query q($group_id: string) {
+            items(func: eq(tg_group_id, $group_id)) @filter(eq(tg_kind, "community")) {
+                tg_group_id tg_uuid tg_name tg_summary tg_entity_edges tg_created_at
+            }
+        }"#;
+        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
+        let res = self.dql_query(dql, vars).await?;
+        let Some(arr) = res["items"].as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let member_entity_uuids = v["tg_entity_edges"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(parse_uuid)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            out.push(CommunityNode {
+                uuid: parse_uuid(v["tg_uuid"].as_str().unwrap_or_default())?,
+                group_id: v["tg_group_id"].as_str().unwrap_or_default().to_string(),
+                name: v["tg_name"].as_str().unwrap_or_default().to_string(),
+                summary: v["tg_summary"].as_str().unwrap_or_default().to_string(),
+                member_entity_uuids,
+                created_at: parse_dt(v["tg_created_at"].as_str().unwrap_or_default())?,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.uuid.cmp(&b.uuid))
+        });
+        out.truncate(limit);
+        Ok(out)
     }
 }
 

@@ -1,6 +1,6 @@
 # temporalgraph-rs
 
-Bi-temporal knowledge graph engine in Rust with pluggable graph backends, OpenAI-compatible LLM extraction/embeddings, REST (`/v1`) and MCP (`stdio` / HTTP) servers, and event-driven broker ingestion.
+Bi-temporal knowledge graph engine in Rust with pluggable graph backends, declarative RON ontologies with parent-type hierarchies, OpenAI-compatible LLM extraction/embeddings (with semaphore pacing and relative temporal resolution), explicit bounded label-propagation communities, REST (`/v1`) and MCP (`stdio` / HTTP) servers, and event-driven broker ingestion.
 
 ## Requirements
 

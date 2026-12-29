@@ -63,3 +63,18 @@ required-features = ["events-nats"]
 name = "verify_schemas"
 path = "../../examples/verify_schemas.rs"
 required-features = ["grafeo"]
+
+[[example]]
+name = "ontology_and_communities"
+path = "../../examples/ontology_and_communities.rs"
+required-features = ["grafeo"]
+
+[[example]]
+name = "eventing_graphiti_parity"
+path = "../../examples/eventing_graphiti_parity.rs"
+required-features = ["events-nats"]
+
+[[example]]
+name = "verify_schema_parity"
+path = "../../examples/verify_schema_parity.rs"
+required-features = ["grafeo"]

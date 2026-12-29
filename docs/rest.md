@@ -129,6 +129,57 @@ curl -s -X POST "http://127.0.0.1:8080/v1/groups/acme/edges/${EDGE_UUID}/invalid
 # {"invalidated":true,"edge_uuid":"...","group_id":"acme","invalid_at":"2024-06-01T00:00:00Z"}
 ```
 
+### 7. Dedicated Node & Episode Search (`POST /v1/groups/{group_id}/search/{nodes,episodes}`)
+
+```bash
+# Search entity nodes (with optional ontology label filter)
+curl -s -X POST http://127.0.0.1:8080/v1/groups/acme/search/nodes \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Alice","labels":["Person"],"limit":10}'
+
+# Search episodes
+curl -s -X POST http://127.0.0.1:8080/v1/groups/acme/search/episodes \
+  -H "Content-Type: application/json" \
+  -d '{"query":"ep-1","limit":10}'
+```
+
+### 8. Update & Delete Operations (`PUT` / `DELETE`)
+
+```bash
+# Update episode
+curl -s -X PUT "http://127.0.0.1:8080/v1/groups/acme/episodes/${EPISODE_UUID}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"ep-1-updated"}'
+
+# Update entity (regenerates name_embedding if name changes)
+curl -s -X PUT "http://127.0.0.1:8080/v1/groups/acme/entities/${ENTITY_UUID}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Alice Smith","labels":["Employee"],"attributes":{"nested":{"dept":"eng"}}}'
+
+# Update entity edge (regenerates fact_embedding if fact changes)
+curl -s -X PUT "http://127.0.0.1:8080/v1/groups/acme/edges/${EDGE_UUID}" \
+  -H "Content-Type: application/json" \
+  -d '{"fact":"Alice Smith works at Acme"}'
+
+# Delete a single episode
+curl -s -X DELETE "http://127.0.0.1:8080/v1/groups/acme/episodes/${EPISODE_UUID}"
+
+# Delete all edges of a relation type in group_id
+curl -s -X DELETE "http://127.0.0.1:8080/v1/groups/acme/edges?edge_name=WORKS_AT"
+
+# Purge an entire group_id
+curl -s -X DELETE "http://127.0.0.1:8080/v1/groups/acme"
+```
+
+### 9. Explicit Communities (`POST .../communities/build` & `GET .../communities`)
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/v1/groups/acme/communities/build
+# {"group_ids":["acme"],"communities_created":1,"sweeps":2,"converged":true}
+
+curl -s http://127.0.0.1:8080/v1/groups/acme/communities
+```
+
 ## Status Codes & RFC 9457 Error Responses
 
 Errors are returned as `application/problem+json` (`ProblemDetails { type, title, status, detail }`):

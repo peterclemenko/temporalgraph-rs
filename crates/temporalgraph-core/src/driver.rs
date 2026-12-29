@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::CoreError;
-use crate::types::{EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, Subgraph};
+use crate::types::{CommunityNode, EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, Subgraph};
 
 /// Declares the capabilities supported by a [`GraphDriver`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -156,4 +156,36 @@ pub trait GraphDriver: Send + Sync {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError>;
+
+    /// Lists up to `limit` [`EntityNode`]s in `group_id`.
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError>;
+
+    /// Deletes a single [`EpisodicNode`] (and its incident [`EpisodicEdge`]s) by `group_id` and `uuid`.
+    /// Returns `true` if an episode was deleted.
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError>;
+
+    /// Deletes all [`EntityEdge`]s matching `edge_name` in `group_id`.
+    /// Returns the number of deleted edges.
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError>;
+
+    /// Purges all nodes, edges, and communities belonging to `group_id`.
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError>;
+
+    /// Persists or updates a [`CommunityNode`].
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError>;
+
+    /// Lists up to `limit` [`CommunityNode`]s in `group_id`.
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError>;
 }

@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
-    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, GraphDriver,
-    InMemoryGraphDriver, Subgraph,
+    CommunityNode, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodicEdge,
+    EpisodicNode, GraphDriver, InMemoryGraphDriver, Subgraph,
 };
 use uuid::Uuid;
 
@@ -288,6 +288,67 @@ impl GraphDriver for GrafeoDriver {
         self.backing
             .get_subgraph(group_id, center_uuid, max_hops, as_of)
             .await
+    }
+
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError> {
+        self.backing.list_entities(group_id, limit).await
+    }
+
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        let deleted = self.backing.delete_episode(group_id, uuid).await?;
+        if deleted {
+            self.persist_if_configured()?;
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        let count = self
+            .backing
+            .delete_entity_edges_by_type(group_id, edge_name)
+            .await?;
+        if count > 0 {
+            self.persist_if_configured()?;
+        }
+        Ok(count)
+    }
+
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.delete_group(group_id).await?;
+        self.persist_if_configured()
+    }
+
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.save_community(community).await?;
+        self.persist_if_configured()
+    }
+
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        self.backing.list_communities(group_id, limit).await
     }
 }
 

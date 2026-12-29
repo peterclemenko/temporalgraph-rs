@@ -11,8 +11,8 @@ use redis::Value as RedisValue;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
-    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource, EpisodicEdge,
-    EpisodicNode, GraphDriver, Subgraph,
+    CommunityNode, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource,
+    EpisodicEdge, EpisodicNode, GraphDriver, Subgraph,
 };
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -785,6 +785,106 @@ impl GraphDriver for FalkorDbDriver {
             edges,
             episodes: Vec::new(),
         })
+    }
+
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("limit", serde_json::json!(limit)),
+            ],
+            "MATCH (n:Entity { group_id: $group_id }) RETURN n.payload ORDER BY n.uuid ASC LIMIT $limit",
+        )?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| row_to_entity(cols))
+            .collect()
+    }
+
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("uuid", serde_json::json!(uuid.to_string())),
+            ],
+            "MATCH (e:Episodic { group_id: $group_id, uuid: $uuid }) WITH e, count(e) AS cnt DETACH DELETE e RETURN cnt",
+        )?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
+        Ok(!extract_rows(&resp).is_empty())
+    }
+
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("edge_name", serde_json::json!(edge_name)),
+            ],
+            "MATCH ()-[r:RELATES_TO { group_id: $group_id, name: $edge_name }]->() WITH r DELETE r RETURN count(r)",
+        )?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
+        let count = extract_rows(&resp)
+            .first()
+            .and_then(|cols| cols.first())
+            .and_then(redis_val_to_string)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        Ok(count)
+    }
+
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.delete_group_graph(group_id).await
+    }
+
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(community)?;
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(community.group_id)),
+                ("uuid", serde_json::json!(community.uuid.to_string())),
+                (
+                    "created_at",
+                    serde_json::json!(community.created_at.to_rfc3339()),
+                ),
+                ("payload", serde_json::json!(payload)),
+            ],
+            "MERGE (c:Community { group_id: $group_id, uuid: $uuid }) \
+             SET c.created_at = $created_at, c.payload = $payload",
+        )?;
+        self.graph_query_for_group(&community.group_id, &q).await?;
+        Ok(())
+    }
+
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("limit", serde_json::json!(limit)),
+            ],
+            "MATCH (c:Community { group_id: $group_id }) RETURN c.payload ORDER BY c.created_at DESC, c.uuid ASC LIMIT $limit",
+        )?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| {
+                let raw = cols.first().and_then(redis_val_to_string).ok_or_else(|| {
+                    CoreError::Driver("missing FalkorDB community payload".to_string())
+                })?;
+                Ok(serde_json::from_str::<CommunityNode>(&raw)?)
+            })
+            .collect()
     }
 }
 

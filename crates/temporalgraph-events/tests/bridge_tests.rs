@@ -337,3 +337,34 @@ async fn backpressure_limits_concurrent_in_flight_deliveries() {
     }
     assert_eq!(bridge.available_permits(), 2);
 }
+
+#[tokio::test]
+async fn emits_core10_event_kinds_with_traceparent() {
+    let engine = Arc::new(TemporalEngine::new(
+        Arc::new(InMemoryGraphDriver::new()),
+        Arc::new(TestLlm {
+            gate: None,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_observed: Arc::new(AtomicUsize::new(0)),
+        }),
+    ));
+    let publisher = Arc::new(MockPublisher::default());
+    let bridge = EventBridge::new(engine, publisher.clone(), EventBridgeConfig::default());
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    for (kind, expected_topic) in [
+        (EventKind::EpisodeDeleted, "temporalgraph.episode.deleted"),
+        (EventKind::EntityUpdated, "temporalgraph.entity.updated"),
+        (EventKind::EdgeUpdated, "temporalgraph.edge.updated"),
+        (EventKind::CommunityBuilt, "temporalgraph.community.built"),
+    ] {
+        bridge
+            .emit_event(kind, "g-c10", json!({"ok": true}), Some(tp.to_string()))
+            .await
+            .unwrap();
+        let published = publisher.published.lock().await;
+        let last = published.last().unwrap();
+        assert_eq!(last.1, expected_topic);
+        assert_eq!(last.2.get(TRACEPARENT_HEADER).map(String::as_str), Some(tp));
+    }
+}

@@ -123,6 +123,63 @@ pub struct MemoryNeighborsParams {
     pub as_of: Option<String>,
 }
 
+/// Parameters for `memory_search_nodes`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemorySearchNodesParams {
+    pub group_id: String,
+    pub query: String,
+    pub labels: Option<Vec<String>>,
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `memory_search_episodes`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemorySearchEpisodesParams {
+    pub group_id: String,
+    pub query: String,
+    pub limit: Option<usize>,
+}
+
+/// Parameters for `memory_build_communities`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryBuildCommunitiesParams {
+    pub group_ids: Vec<String>,
+}
+
+/// Parameters for `memory_update_entity`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryUpdateEntityParams {
+    pub group_id: String,
+    pub entity_uuid: String,
+    pub name: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub summary: Option<String>,
+    pub attributes: Option<serde_json::Value>,
+}
+
+/// Parameters for `memory_update_edge`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryUpdateEdgeParams {
+    pub group_id: String,
+    pub edge_uuid: String,
+    pub name: Option<String>,
+    pub fact: Option<String>,
+    pub attributes: Option<serde_json::Value>,
+}
+
+/// Parameters for `memory_delete_episode`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryDeleteEpisodeParams {
+    pub group_id: String,
+    pub episode_uuid: String,
+}
+
+/// Parameters for `memory_delete_group`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MemoryDeleteGroupParams {
+    pub group_id: String,
+}
+
 /// MCP server wrapper around [`TemporalEngine`].
 #[derive(Clone)]
 pub struct TemporalGraphMcp<D: GraphDriver + 'static, L: LlmClient + 'static> {
@@ -458,6 +515,155 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
             .await
         {
             Ok(subgraph) => tool_json_result(&subgraph),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_search_nodes",
+        description = "Search entity nodes in `group_id` with optional ontology label filtering."
+    )]
+    pub async fn memory_search_nodes(
+        &self,
+        Parameters(params): Parameters<MemorySearchNodesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let labels = params.labels.unwrap_or_default();
+        match self
+            .engine
+            .search_nodes(
+                &params.group_id,
+                &params.query,
+                &labels,
+                params.limit.unwrap_or(10),
+            )
+            .await
+        {
+            Ok(nodes) => tool_json_result(&nodes),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_search_episodes",
+        description = "Search episodic records in `group_id`."
+    )]
+    pub async fn memory_search_episodes(
+        &self,
+        Parameters(params): Parameters<MemorySearchEpisodesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self
+            .engine
+            .search_episodes(&params.group_id, &params.query, params.limit.unwrap_or(10))
+            .await
+        {
+            Ok(eps) => tool_json_result(&eps),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_build_communities",
+        description = "Explicitly build communities across `group_ids` using bounded label propagation."
+    )]
+    pub async fn memory_build_communities(
+        &self,
+        Parameters(params): Parameters<MemoryBuildCommunitiesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.engine.build_communities(&params.group_ids).await {
+            Ok(res) => tool_json_result(&res),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_update_entity",
+        description = "Update an entity node by `group_id` and `entity_uuid`, regenerating embeddings if name changes."
+    )]
+    pub async fn memory_update_entity(
+        &self,
+        Parameters(params): Parameters<MemoryUpdateEntityParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let uuid = match parse_uuid_arg("entity_uuid", &params.entity_uuid) {
+            Ok(u) => u,
+            Err(res) => return Ok(res),
+        };
+        match self
+            .engine
+            .update_entity(
+                &params.group_id,
+                uuid,
+                params.name,
+                params.labels,
+                params.summary,
+                params.attributes,
+            )
+            .await
+        {
+            Ok(entity) => tool_json_result(&entity),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_update_edge",
+        description = "Update an entity edge by `group_id` and `edge_uuid`, regenerating embeddings if fact changes."
+    )]
+    pub async fn memory_update_edge(
+        &self,
+        Parameters(params): Parameters<MemoryUpdateEdgeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let uuid = match parse_uuid_arg("edge_uuid", &params.edge_uuid) {
+            Ok(u) => u,
+            Err(res) => return Ok(res),
+        };
+        match self
+            .engine
+            .update_entity_edge(
+                &params.group_id,
+                uuid,
+                params.name,
+                params.fact,
+                params.attributes,
+            )
+            .await
+        {
+            Ok(edge) => tool_json_result(&edge),
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_delete_episode",
+        description = "Delete a single episode by `group_id` and `episode_uuid`."
+    )]
+    pub async fn memory_delete_episode(
+        &self,
+        Parameters(params): Parameters<MemoryDeleteEpisodeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let uuid = match parse_uuid_arg("episode_uuid", &params.episode_uuid) {
+            Ok(u) => u,
+            Err(res) => return Ok(res),
+        };
+        match self.engine.delete_episode(&params.group_id, uuid).await {
+            Ok(deleted) => {
+                tool_json_result(&serde_json::json!({ "deleted": deleted, "episode_uuid": uuid }))
+            }
+            Err(err) => map_core_err_to_tool_or_protocol(err),
+        }
+    }
+
+    #[tool(
+        name = "memory_delete_group",
+        description = "Purge all nodes, edges, and communities belonging to `group_id`."
+    )]
+    pub async fn memory_delete_group(
+        &self,
+        Parameters(params): Parameters<MemoryDeleteGroupParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.engine.delete_group(&params.group_id).await {
+            Ok(()) => tool_json_result(
+                &serde_json::json!({ "deleted": true, "group_id": params.group_id }),
+            ),
             Err(err) => map_core_err_to_tool_or_protocol(err),
         }
     }

@@ -5,9 +5,10 @@
 All four backends persist the same logical bi-temporal model defined in `temporalgraph-core`:
 
 - **`EpisodicNode`**: `uuid`, `group_id`, `name`, `source` (`Text | Message | Json`), `source_description`, `content`, `valid_at`, `invalid_at`, `created_at`, `expired_at`, `entity_edges`.
-- **`EntityNode`**: `uuid`, `group_id`, `name`, `labels`, `summary`, `attributes` (JSON), `name_embedding`, `valid_at`, `invalid_at`, `created_at`, `expired_at`.
-- **`EpisodicEdge`**: links an `EpisodicNode` to a mentioned `EntityNode` (`uuid`, `group_id`, `source_node_uuid`, `target_node_uuid`, `created_at`).
+- **`EntityNode`**: `uuid`, `group_id`, `name`, `labels` (supporting ontology subtypes), `summary`, `attributes` (JSON, serialized as JSON string on backends without nested map schemas), `name_embedding`, `valid_at`, `invalid_at`, `created_at`, `expired_at`.
+- **`EpisodicEdge`**: links an `EpisodicNode` to a mentioned `EntityNode` (`uuid`, `group_id`, `source_node_uuid`, `target_node_uuid`, `created_at`) for provenance.
 - **`EntityEdge`**: temporal fact connecting two `EntityNode`s (`uuid`, `group_id`, `source_node_uuid`, `target_node_uuid`, `name`, `fact`, `fact_embedding`, `episodes`, `attributes`, `valid_at`, `invalid_at`, `created_at`, `expired_at`).
+- **`CommunityNode`**: `uuid`, `group_id`, `name`, `summary`, `member_entity_uuids`, `created_at` (built explicitly via `build_communities`).
 
 ### Contradiction & Invalidation Semantics
 
@@ -21,7 +22,7 @@ Contradicting or explicitly invalidated facts are **never hard-deleted**:
 ## Neo4j (`temporalgraph-driver-neo4j`)
 
 - **Labels & Relationships**:
-  - Nodes: `:Episodic`, `:Entity`
+  - Nodes: `:Episodic`, `:Entity`, `:Community`
   - Relationships: `(:Episodic)-[:MENTIONS]->(:Entity)`, `(:Entity)-[:RELATES_TO]->(:Entity)`
 - **Exact `ensure_indexes()` DDL**:
   ```cypher
@@ -38,14 +39,16 @@ Contradicting or explicitly invalidated facts are **never hard-deleted**:
   - `list_episodes`: `MATCH (e:Episodic { group_id: $group_id }) RETURN e ORDER BY e.valid_at DESC, e.uuid ASC LIMIT $limit`.
   - `get_subgraph`: `max_hops == 0` returns only `center_uuid`; `>= 1` clamps to `1..=8` and runs `MATCH (center)-[r:RELATES_TO*1..{hops}]-(other)` filtered by `matches_temporal(as_of, None, false)`.
   - `apply_edge_delta`: runs invalidations and upserts in a single Bolt transaction (`Graph::start_txn()`), validating `fact_embedding.len() == vector_dimensions` before commit.
-  - `cleanup_group`: `MATCH (n { group_id: $group_id }) DETACH DELETE n`.
+  - `cleanup_group` / `delete_group`: `MATCH (n { group_id: $group_id }) DETACH DELETE n`.
+  - `delete_episode`: `MATCH (e:Episodic { group_id: $group_id, uuid: $uuid }) ... DETACH DELETE e`.
+  - `delete_entity_edges_by_type`: `MATCH ()-[r:RELATES_TO { group_id: $group_id, name: $edge_name }]->() ... DELETE r`.
 
 ---
 
 ## FalkorDB (`temporalgraph-driver-falkordb`)
 
 - **Tenant Graph Keys**: Each `group_id` is isolated into its own FalkorDB graph key via `graph_key_for_group(group_id)` = `"{graph_name}:{group_id}"` (plus `group_id` property predicates on all nodes/edges).
-- **Nodes & Relationships**: `:Episodic`, `:Entity`, and `[:RELATES_TO]` store a serialized JSON `payload` alongside indexed scalar properties (`group_id`, `uuid`, `name`, `fact`, `fact_embedding: vecf32(...)`).
+- **Nodes & Relationships**: `:Episodic`, `:Entity`, `:Community`, and `[:RELATES_TO]` store a serialized JSON `payload` alongside indexed scalar properties (`group_id`, `uuid`, `name`, `fact`, `fact_embedding: vecf32(...)`).
 - **Exact `ensure_indexes()` Statements**:
   ```cypher
   CREATE INDEX FOR (e:Episodic) ON (e.group_id, e.uuid);
@@ -90,7 +93,7 @@ Contradicting or explicitly invalidated facts are **never hard-deleted**:
   tg_embedding_json: string .
   ```
 - **Representation & Search**:
-  - Episodes (`tg_kind: "episode"`), entities (`tg_kind: "entity"`), episodic edges (`tg_kind: "episodic_edge"`), and entity edges (`tg_kind: "entity_edge"`) are stored as Dgraph UIDs queried via `/api.Dgraph/Query` with `commit_now: true` upserts (retried on transient `Aborted`).
+  - Episodes (`tg_kind: "episode"`), entities (`tg_kind: "entity"`), episodic edges (`tg_kind: "episodic_edge"`), entity edges (`tg_kind: "entity_edge"`), and communities (`tg_kind: "community"`) are stored as Dgraph UIDs queried via `/api.Dgraph/Query` with `commit_now: true` upserts (retried on transient `Aborted`).
   - `supports_vector_search` is `false` (`max_embedding_dims: None`); `TemporalEngine::search` performs Rust-side RRF over `tg_fact` fulltext (`anyoftext`) and `get_subgraph` BFS traversal (`max_hops` clamped to `1..=8`, `0` = center only).
   - `list_episodes` sorts in Rust by `valid_at DESC, uuid ASC` to ensure deterministic ordering regardless of Dgraph's `hour` datetime index granularity.
   - `cleanup_group`: deletes all 22 `tg_*` predicates via `del_nquads` (`uid(u) <pred> * .`) for `eq(tg_group_id, $group_id)`.

@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use neo4rs::{ConfigBuilder, Graph, Node, Relation, Row, query};
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
-    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource, EpisodicEdge,
-    EpisodicNode, GraphDriver, Subgraph,
+    CommunityNode, CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource,
+    EpisodicEdge, EpisodicNode, GraphDriver, Subgraph,
 };
 use uuid::Uuid;
 
@@ -1049,6 +1049,173 @@ impl GraphDriver for Neo4jDriver {
             edges,
             episodes: Vec::new(),
         })
+    }
+
+    async fn list_entities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityNode>, CoreError> {
+        let mut stream = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (n:Entity { group_id: $group_id }) \
+                     RETURN n ORDER BY n.uuid ASC LIMIT $limit",
+                )
+                .param("group_id", group_id)
+                .param("limit", limit as i64),
+            )
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j list_entities error: {e}")))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = stream
+            .next()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j row error: {e}")))?
+        {
+            let node: Node = row
+                .get("n")
+                .map_err(|e| CoreError::Driver(format!("neo4j missing node 'n': {e}")))?;
+            out.push(node_to_entity(&node)?);
+        }
+        Ok(out)
+    }
+
+    async fn delete_episode(&self, group_id: &str, uuid: Uuid) -> Result<bool, CoreError> {
+        let mut stream = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Episodic { group_id: $group_id, uuid: $uuid }) \
+                     WITH e, count(e) AS cnt \
+                     DETACH DELETE e \
+                     RETURN cnt",
+                )
+                .param("group_id", group_id)
+                .param("uuid", uuid.to_string()),
+            )
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j delete_episode error: {e}")))?;
+        Ok(stream
+            .next()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j row error: {e}")))?
+            .is_some())
+    }
+
+    async fn delete_entity_edges_by_type(
+        &self,
+        group_id: &str,
+        edge_name: &str,
+    ) -> Result<usize, CoreError> {
+        let mut stream = self
+            .graph
+            .execute(
+                query(
+                    "MATCH ()-[r:RELATES_TO { group_id: $group_id, name: $edge_name }]->() \
+                     WITH collect(r) AS rels \
+                     FOREACH (x IN rels | DELETE x) \
+                     RETURN size(rels) AS cnt",
+                )
+                .param("group_id", group_id)
+                .param("edge_name", edge_name),
+            )
+            .await
+            .map_err(|e| {
+                CoreError::Driver(format!("neo4j delete_entity_edges_by_type error: {e}"))
+            })?;
+        let Some(row) = stream
+            .next()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j row error: {e}")))?
+        else {
+            return Ok(0);
+        };
+        let cnt: i64 = row.get("cnt").unwrap_or(0);
+        Ok(cnt.max(0) as usize)
+    }
+
+    async fn delete_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.cleanup_group(group_id).await
+    }
+
+    async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError> {
+        let members: Vec<String> = community
+            .member_entity_uuids
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        self.graph
+            .run(
+                query(
+                    "MERGE (c:Community { group_id: $group_id, uuid: $uuid }) \
+                     SET c.name = $name, \
+                         c.summary = $summary, \
+                         c.member_entity_uuids = $members, \
+                         c.created_at = $created_at",
+                )
+                .param("group_id", community.group_id.as_str())
+                .param("uuid", community.uuid.to_string())
+                .param("name", community.name.as_str())
+                .param("summary", community.summary.as_str())
+                .param("members", members)
+                .param("created_at", community.created_at.to_rfc3339()),
+            )
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j save_community error: {e}")))?;
+        Ok(())
+    }
+
+    async fn list_communities(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CommunityNode>, CoreError> {
+        let mut stream = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (c:Community { group_id: $group_id }) \
+                     RETURN c ORDER BY c.created_at DESC, c.uuid ASC LIMIT $limit",
+                )
+                .param("group_id", group_id)
+                .param("limit", limit as i64),
+            )
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j list_communities error: {e}")))?;
+
+        let mut out = Vec::new();
+        while let Some(row) = stream
+            .next()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j row error: {e}")))?
+        {
+            let node: Node = row
+                .get("c")
+                .map_err(|e| CoreError::Driver(format!("neo4j missing node 'c': {e}")))?;
+            let uuid_s: String = node
+                .get("uuid")
+                .map_err(|e| CoreError::Driver(format!("neo4j community uuid error: {e}")))?;
+            let member_strs: Vec<String> = node.get("member_entity_uuids").unwrap_or_default();
+            let member_entity_uuids = member_strs
+                .iter()
+                .map(|s| parse_uuid(s))
+                .collect::<Result<Vec<_>, _>>()?;
+            let created_s: String = node
+                .get("created_at")
+                .map_err(|e| CoreError::Driver(format!("neo4j community created_at error: {e}")))?;
+            out.push(CommunityNode {
+                uuid: parse_uuid(&uuid_s)?,
+                group_id: node.get("group_id").unwrap_or_default(),
+                name: node.get("name").unwrap_or_default(),
+                summary: node.get("summary").unwrap_or_default(),
+                member_entity_uuids,
+                created_at: parse_dt(&created_s)?,
+            });
+        }
+        Ok(out)
     }
 }
 

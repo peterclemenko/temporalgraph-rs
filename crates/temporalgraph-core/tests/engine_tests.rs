@@ -402,3 +402,176 @@ fn schemars_generates_schemas_for_all_core_types() {
     let _ = schema_for!(ScoredFact);
     let _ = schema_for!(Subgraph);
 }
+
+#[tokio::test]
+async fn ontology_provenance_updates_deletes_search_presets_and_communities() {
+    use temporalgraph_core::{EdgeTypeSpec, EngineConfig, EntityTypeSpec, OntologySchema};
+
+    let ontology = OntologySchema {
+        entity_types: vec![
+            EntityTypeSpec {
+                name: "Person".to_string(),
+                parent_type: None,
+                description: "Human".to_string(),
+                required_attributes: vec![],
+            },
+            EntityTypeSpec {
+                name: "Employee".to_string(),
+                parent_type: Some("Person".to_string()),
+                description: "Employed person".to_string(),
+                required_attributes: vec![],
+            },
+        ],
+        edge_types: vec![
+            EdgeTypeSpec {
+                name: "RELATES_TO".to_string(),
+                parent_type: None,
+                description: "Generic relation".to_string(),
+                source_types: vec![],
+                target_types: vec![],
+            },
+            EdgeTypeSpec {
+                name: "MANAGES".to_string(),
+                parent_type: Some("RELATES_TO".to_string()),
+                description: "Management relation".to_string(),
+                source_types: vec!["Employee".to_string()],
+                target_types: vec!["Employee".to_string()],
+            },
+        ],
+    };
+    let ron_str = ron::to_string(&ontology).unwrap();
+    let parsed_ontology: OntologySchema = ron::from_str(&ron_str).unwrap();
+    assert_eq!(parsed_ontology, ontology);
+
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(RelationScopedContradictionLlm {
+        driver: driver.clone(),
+    });
+    let engine = TemporalEngine::with_config(
+        driver.clone(),
+        llm,
+        EngineConfig {
+            max_concurrent_extractions: 2,
+            max_concurrent_embeddings: 2,
+            community_max_sweeps: 5,
+        },
+        Some(ontology),
+    );
+
+    let ing = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: Some("t1".to_string()),
+            group_id: "g-core".to_string(),
+            name: "org-chart".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | MANAGES | Bob | Alice manages Bob".to_string(),
+            reference_time: dt(2024, 1, 10),
+        })
+        .await
+        .unwrap();
+
+    // Provenance links episode -> edges
+    let (ep, prov_edges) = engine
+        .get_episode_provenance("g-core", ing.episode_uuid)
+        .await
+        .unwrap();
+    assert!(ep.is_some());
+    assert_eq!(prov_edges.len(), 1);
+    let edge_uuid = prov_edges[0].uuid;
+
+    // Update entity + regenerate embedding + label hierarchy matching
+    let alice = driver
+        .find_entity_by_name("g-core", "Alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let updated_alice = engine
+        .update_entity(
+            "g-core",
+            alice.uuid,
+            Some("Alice Smith".to_string()),
+            Some(vec!["Employee".to_string()]),
+            Some("Engineering manager".to_string()),
+            Some(serde_json::json!({"nested": {"level": 5}})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_alice.name, "Alice Smith");
+    assert!(updated_alice.name_embedding.is_some());
+
+    // Parent-type ontology search: searching "Person" matches "Employee"
+    let node_hits = engine
+        .search_nodes("g-core", "Alice", &["Person".to_string()], 10)
+        .await
+        .unwrap();
+    assert_eq!(node_hits.len(), 1);
+    assert_eq!(node_hits[0].entity.uuid, alice.uuid);
+
+    // Parent-type edge search: searching "RELATES_TO" matches "MANAGES"
+    let mut edge_q = SearchQuery::new("g-core", "manages");
+    edge_q.edge_names = vec!["RELATES_TO".to_string()];
+    let edge_hits = engine.search_edges(edge_q).await.unwrap();
+    assert_eq!(edge_hits.len(), 1);
+
+    // Episode search
+    let ep_hits = engine
+        .search_episodes("g-core", "org-chart", 10)
+        .await
+        .unwrap();
+    assert_eq!(ep_hits.len(), 1);
+
+    // Update episode & edge
+    let updated_ep = engine
+        .update_episode(
+            "g-core",
+            ing.episode_uuid,
+            Some("org-chart-v2".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_ep.name, "org-chart-v2");
+
+    let updated_edge = engine
+        .update_entity_edge(
+            "g-core",
+            edge_uuid,
+            None,
+            Some("Alice Smith manages Bob".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_edge.fact, "Alice Smith manages Bob");
+    assert!(updated_edge.fact_embedding.is_some());
+
+    // Explicit build_communities
+    let comm_res = engine
+        .build_communities(&["g-core".to_string()])
+        .await
+        .unwrap();
+    assert!(comm_res.communities_created >= 1);
+    assert!(comm_res.converged);
+    let comms = engine.list_communities("g-core", 10).await.unwrap();
+    assert!(!comms.is_empty());
+
+    // Delete operations
+    assert_eq!(
+        engine
+            .delete_entity_edges_by_type("g-core", "MANAGES")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        engine
+            .delete_episode("g-core", ing.episode_uuid)
+            .await
+            .unwrap()
+    );
+    engine.delete_group("g-core").await.unwrap();
+    assert!(driver.list_entities("g-core", 10).await.unwrap().is_empty());
+}
