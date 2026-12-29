@@ -6,7 +6,8 @@ license.workspace = true
 
 [features]
 default = []
-integration-tests = []
+integration = ["temporalgraph-core/test-support"]
+integration-tests = ["integration"]
 
 [dependencies]
 temporalgraph-core.workspace = true

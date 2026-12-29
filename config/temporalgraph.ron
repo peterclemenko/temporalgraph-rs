@@ -25,6 +25,7 @@
         neo4j_password_env: "NEO4J_PASSWORD",
         falkordb_url: "redis://127.0.0.1:6379",
         falkordb_graph: "temporalgraph",
+        // Dgraph uses DQL fulltext + Rust-side RRF fusion (supports_vector_search = false).
         dgraph_endpoint: "http://127.0.0.1:9080",
         grafeo_data_dir: None,
     ),

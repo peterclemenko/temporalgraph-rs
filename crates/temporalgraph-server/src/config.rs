@@ -4,8 +4,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use temporalgraph_llm::LlmEndpointConfig;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BackendKind {
     #[default]
     InMemory,
@@ -14,7 +13,6 @@ pub enum BackendKind {
     Dgraph,
     Grafeo,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpServerConfig {

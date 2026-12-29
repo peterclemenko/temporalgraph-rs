@@ -84,14 +84,16 @@ impl LlmEndpointConfig {
     /// Resolves the bearer token from `api_key` or `api_key_env`, if configured.
     pub fn resolve_api_key(&self) -> Option<String> {
         if let Some(key) = &self.api_key
-            && !key.trim().is_empty() {
-                return Some(key.clone());
-            }
+            && !key.trim().is_empty()
+        {
+            return Some(key.clone());
+        }
         if let Some(env_name) = &self.api_key_env
             && let Ok(val) = std::env::var(env_name)
-                && !val.trim().is_empty() {
-                    return Some(val);
-                }
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
         None
     }
 

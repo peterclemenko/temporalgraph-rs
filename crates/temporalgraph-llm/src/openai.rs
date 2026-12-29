@@ -257,13 +257,15 @@ impl OpenAiCompatibleClient {
 fn strip_markdown_json_fences(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```json")
-        && let Some(inner) = rest.strip_suffix("```") {
-            return inner.trim();
-        }
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
     if let Some(rest) = trimmed.strip_prefix("```")
-        && let Some(inner) = rest.strip_suffix("```") {
-            return inner.trim();
-        }
+        && let Some(inner) = rest.strip_suffix("```")
+    {
+        return inner.trim();
+    }
     trimmed
 }
 

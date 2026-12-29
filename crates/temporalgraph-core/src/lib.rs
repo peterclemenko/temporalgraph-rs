@@ -14,6 +14,8 @@ pub mod engine;
 pub mod error;
 pub mod llm;
 pub mod mock;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod types;
 
 pub use driver::{DriverCapabilities, GraphDriver};

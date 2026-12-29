@@ -7,7 +7,8 @@ license.workspace = true
 [features]
 default = []
 experimental-grafeo-core = []
-integration-tests = []
+integration = ["temporalgraph-core/test-support"]
+integration-tests = ["integration"]
 
 [dependencies]
 temporalgraph-core.workspace = true

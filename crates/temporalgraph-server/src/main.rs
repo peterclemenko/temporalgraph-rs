@@ -102,9 +102,10 @@ async fn main() -> anyhow::Result<()> {
     let result = dispatch_backend(cfg, llm, command).await;
 
     if let Some(provider) = tracer_provider
-        && let Err(err) = provider.shutdown() {
-            tracing::warn!(error = ?err, "failed to flush OTLP tracer provider");
-        }
+        && let Err(err) = provider.shutdown()
+    {
+        tracing::warn!(error = ?err, "failed to flush OTLP tracer provider");
+    }
 
     result
 }
@@ -150,6 +151,7 @@ async fn dispatch_backend(
                     temporalgraph_driver_falkordb::FalkorDbConfig {
                         url: cfg.backend.falkordb_url.clone(),
                         graph_name: cfg.backend.falkordb_graph.clone(),
+                        ..Default::default()
                     },
                 )
                 .await?,

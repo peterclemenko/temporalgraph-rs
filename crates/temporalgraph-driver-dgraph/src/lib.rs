@@ -85,21 +85,42 @@ impl DgraphDriver {
     }
 
     /// Installs the `temporalgraph` DQL schema via `/api.Dgraph/Alter`.
+    ///
+    /// Retries briefly if Dgraph reports pending transactions from concurrent operations.
     pub async fn ensure_schema(&self) -> Result<(), CoreError> {
-        let mut grpc = Grpc::new(self.channel.clone());
-        grpc.ready()
-            .await
-            .map_err(|e| CoreError::Driver(format!("dgraph grpc ready error: {e}")))?;
-        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/api.Dgraph/Alter");
-        let codec: ProstCodec<Operation, Payload> = ProstCodec::default();
-        let op = Operation {
-            schema: DGRAPH_SCHEMA.to_string(),
-            ..Default::default()
-        };
-        grpc.unary(tonic::Request::new(op), path, codec)
-            .await
-            .map_err(|e| CoreError::Driver(format!("dgraph alter schema error: {e}")))?;
-        Ok(())
+        let mut last_err = None;
+        for attempt in 0..15 {
+            let mut grpc = Grpc::new(self.channel.clone());
+            grpc.ready()
+                .await
+                .map_err(|e| CoreError::Driver(format!("dgraph grpc ready error: {e}")))?;
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/api.Dgraph/Alter");
+            let codec: ProstCodec<Operation, Payload> = ProstCodec::default();
+            let op = Operation {
+                schema: DGRAPH_SCHEMA.to_string(),
+                ..Default::default()
+            };
+            match grpc.unary(tonic::Request::new(op), path, codec).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if (msg.contains("Pending transactions found") || msg.contains("Please retry"))
+                        && attempt < 14
+                    {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    return Err(CoreError::Driver(format!("dgraph alter schema error: {e}")));
+                }
+            }
+        }
+        Err(CoreError::Driver(format!(
+            "dgraph alter schema error after retries: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        )))
     }
 
     async fn dql_query(
@@ -137,28 +158,123 @@ impl DgraphDriver {
         cond: &str,
         set_obj: serde_json::Value,
     ) -> Result<(), CoreError> {
-        let mut grpc = Grpc::new(self.channel.clone());
-        grpc.ready()
-            .await
-            .map_err(|e| CoreError::Driver(format!("dgraph grpc ready error: {e}")))?;
-        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/api.Dgraph/Query");
-        let codec: ProstCodec<Request, Response> = ProstCodec::default();
-        let req = Request {
-            query: lookup_dql.to_string(),
-            vars,
-            mutations: vec![Mutation {
-                set_json: serde_json::to_vec(&set_obj)?,
-                cond: cond.to_string(),
+        let set_bytes = serde_json::to_vec(&set_obj)?;
+        for attempt in 0..8 {
+            let mut grpc = Grpc::new(self.channel.clone());
+            grpc.ready()
+                .await
+                .map_err(|e| CoreError::Driver(format!("dgraph grpc ready error: {e}")))?;
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/api.Dgraph/Query");
+            let codec: ProstCodec<Request, Response> = ProstCodec::default();
+            let req = Request {
+                query: lookup_dql.to_string(),
+                vars: vars.clone(),
+                mutations: vec![Mutation {
+                    set_json: set_bytes.clone(),
+                    cond: cond.to_string(),
+                    commit_now: true,
+                    ..Default::default()
+                }],
                 commit_now: true,
                 ..Default::default()
-            }],
-            commit_now: true,
-            ..Default::default()
-        };
-        grpc.unary(tonic::Request::new(req), path, codec)
-            .await
-            .map_err(|e| CoreError::Driver(format!("dgraph upsert error: {e}")))?;
-        Ok(())
+            };
+            match grpc.unary(tonic::Request::new(req), path, codec).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if (msg.contains("Transaction has been aborted")
+                        || msg.contains("Aborted")
+                        || msg.contains("Please retry"))
+                        && attempt < 7
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1)))
+                            .await;
+                        continue;
+                    }
+                    return Err(CoreError::Driver(format!("dgraph upsert error: {e}")));
+                }
+            }
+        }
+        unreachable!("dql_upsert loop always returns")
+    }
+
+    /// Deletes all Dgraph nodes belonging to `group_id` via a DQL delete mutation
+    /// (intended for deterministic test cleanup).
+    pub async fn cleanup_group(&self, group_id: &str) -> Result<(), CoreError> {
+        const PREDICATES: &[&str] = &[
+            "tg_kind",
+            "tg_group_id",
+            "tg_uuid",
+            "tg_name",
+            "tg_name_lower",
+            "tg_source",
+            "tg_source_description",
+            "tg_content",
+            "tg_labels",
+            "tg_summary",
+            "tg_attributes",
+            "tg_edge_name",
+            "tg_fact",
+            "tg_episodes",
+            "tg_entity_edges",
+            "tg_source_uuid",
+            "tg_target_uuid",
+            "tg_valid_at",
+            "tg_invalid_at",
+            "tg_created_at",
+            "tg_expired_at",
+            "tg_embedding_json",
+        ];
+        let lookup = r#"query q($group_id: string) {
+            items(func: eq(tg_group_id, $group_id)) {
+                u as uid
+            }
+        }"#;
+        let del_nquads: Vec<u8> = PREDICATES
+            .iter()
+            .map(|p| format!("<uid(u)> <{p}> * .\n"))
+            .collect::<String>()
+            .into_bytes();
+        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
+
+        for attempt in 0..8 {
+            let mut grpc = Grpc::new(self.channel.clone());
+            grpc.ready()
+                .await
+                .map_err(|e| CoreError::Driver(format!("dgraph grpc ready error: {e}")))?;
+            let path = tonic::codegen::http::uri::PathAndQuery::from_static("/api.Dgraph/Query");
+            let codec: ProstCodec<Request, Response> = ProstCodec::default();
+            let req = Request {
+                query: lookup.to_string(),
+                vars: vars.clone(),
+                mutations: vec![Mutation {
+                    del_nquads: del_nquads.clone(),
+                    commit_now: true,
+                    ..Default::default()
+                }],
+                commit_now: true,
+                ..Default::default()
+            };
+            match grpc.unary(tonic::Request::new(req), path, codec).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if (msg.contains("Transaction has been aborted")
+                        || msg.contains("Aborted")
+                        || msg.contains("Please retry"))
+                        && attempt < 7
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1)))
+                            .await;
+                        continue;
+                    }
+                    return Err(CoreError::Driver(format!(
+                        "dgraph cleanup_group error: {e}"
+                    )));
+                }
+            }
+        }
+        unreachable!("cleanup_group loop always returns")
     }
 }
 
@@ -357,21 +473,28 @@ impl GraphDriver for DgraphDriver {
         group_id: &str,
         limit: usize,
     ) -> Result<Vec<EpisodicNode>, CoreError> {
-        let dql = r#"query q($group_id: string, $limit: int) {
-            items(func: eq(tg_group_id, $group_id), orderdesc: tg_valid_at, first: $limit) @filter(eq(tg_kind, "episode")) {
+        let dql = r#"query q($group_id: string) {
+            items(func: eq(tg_group_id, $group_id)) @filter(eq(tg_kind, "episode")) {
                 tg_group_id tg_uuid tg_name tg_source tg_source_description tg_content
                 tg_valid_at tg_invalid_at tg_created_at tg_expired_at tg_entity_edges
             }
         }"#;
-        let vars = HashMap::from([
-            ("$group_id".to_string(), group_id.to_string()),
-            ("$limit".to_string(), limit.to_string()),
-        ]);
+        let vars = HashMap::from([("$group_id".to_string(), group_id.to_string())]);
         let res = self.dql_query(dql, vars).await?;
         let Some(arr) = res["items"].as_array() else {
             return Ok(Vec::new());
         };
-        arr.iter().map(json_to_episode).collect()
+        let mut episodes: Vec<EpisodicNode> = arr
+            .iter()
+            .map(json_to_episode)
+            .collect::<Result<Vec<_>, _>>()?;
+        episodes.sort_by(|a, b| {
+            b.valid_at
+                .cmp(&a.valid_at)
+                .then_with(|| a.uuid.cmp(&b.uuid))
+        });
+        episodes.truncate(limit);
+        Ok(episodes)
     }
 
     async fn save_entity(&self, entity: &EntityNode) -> Result<(), CoreError> {
@@ -690,12 +813,25 @@ impl GraphDriver for DgraphDriver {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
+        if max_hops == 0 {
+            let nodes = self
+                .get_entity(group_id, center_uuid)
+                .await?
+                .into_iter()
+                .collect();
+            return Ok(Subgraph {
+                group_id: group_id.to_string(),
+                nodes,
+                edges: Vec::new(),
+                episodes: Vec::new(),
+            });
+        }
         let mut visited = BTreeSet::new();
         let mut frontier = vec![center_uuid];
         visited.insert(center_uuid);
         let mut edges_map: HashMap<Uuid, EntityEdge> = HashMap::new();
 
-        for _ in 0..max_hops.max(1) {
+        for _ in 0..max_hops.clamp(1, 8) {
             let mut next_frontier = Vec::new();
             for node_id in frontier {
                 for edge in self.get_entity_edges(group_id, node_id).await? {
@@ -744,6 +880,7 @@ mod tests {
     fn dgraph_schema_has_no_cypher_and_config_roundtrips() {
         assert!(!DGRAPH_SCHEMA.contains("MATCH"));
         assert!(DGRAPH_SCHEMA.contains("tg_group_id: string @index(exact)"));
+        assert!(DGRAPH_SCHEMA.contains("tg_fact: string @index(fulltext)"));
         let cfg = DgraphConfig::default();
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: DgraphConfig = serde_json::from_str(&json).unwrap();

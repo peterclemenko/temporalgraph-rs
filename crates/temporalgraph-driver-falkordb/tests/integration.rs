@@ -1,20 +1,158 @@
-#![cfg(feature = "integration-tests")]
+#![cfg(feature = "integration")]
 
-use temporalgraph_core::GraphDriver;
+use std::sync::Arc;
+
+use chrono::Utc;
+use temporalgraph_core::test_support::{
+    run_capability_honesty_suite, run_concurrency_contract_suite, run_differential_parity_suite,
+    run_driver_contract_suite, run_edge_case_contract_suite, run_graphiti_feature_suite,
+};
+use temporalgraph_core::{EntityNode, GraphDriver};
 use temporalgraph_driver_falkordb::{FalkorDbConfig, FalkorDbDriver};
+use uuid::Uuid;
+
+async fn connect_falkordb(prefix: &str) -> Arc<FalkorDbDriver> {
+    let url = std::env::var("FALKORDB_URL")
+        .or_else(|_| std::env::var("REDIS_URL"))
+        .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+    let graph_name = format!("temporalgraph_{prefix}_{}", Uuid::new_v4());
+
+    let driver = Arc::new(
+        FalkorDbDriver::connect(FalkorDbConfig {
+            url,
+            graph_name,
+            vector_dimensions: 4,
+        })
+        .await
+        .expect("connect to falkordb"),
+    );
+    driver.ensure_indexes().await.expect("ensure_indexes");
+    driver
+}
 
 #[tokio::test]
-async fn falkordb_container_roundtrip() {
-    let url =
-        std::env::var("FALKORDB_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
-    let graph_name =
-        std::env::var("FALKORDB_GRAPH").unwrap_or_else(|_| "temporalgraph_test".to_string());
-
-    let driver = FalkorDbDriver::connect(FalkorDbConfig { url, graph_name })
-        .await
-        .expect("connect to falkordb");
-
-    driver.health_check().await.expect("health_check");
-    driver.ensure_indexes().await.expect("ensure_indexes");
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_contract_suite() {
+    let driver = connect_falkordb("contract").await;
     assert_eq!(driver.capabilities().driver_name, "falkordb");
+    run_driver_contract_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_concurrency_suite() {
+    let driver = connect_falkordb("concurrency").await;
+    run_concurrency_contract_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_edge_case_suite() {
+    let driver = connect_falkordb("edge").await;
+    run_edge_case_contract_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_capability_honesty_suite() {
+    let driver = connect_falkordb("caps").await;
+    run_capability_honesty_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_graphiti_feature_suite() {
+    let driver = connect_falkordb("graphiti").await;
+    run_graphiti_feature_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_differential_parity_suite() {
+    let driver = connect_falkordb("diff").await;
+    run_differential_parity_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_index_idempotency_and_graph_isolation() {
+    let driver = connect_falkordb("isolation").await;
+
+    // Verify ensure_indexes and ensure_indexes_for_group are idempotent
+    driver.ensure_indexes().await.expect("ensure_indexes #1");
+    driver.ensure_indexes().await.expect("ensure_indexes #2");
+
+    let run_id = Uuid::new_v4();
+    let group_a = format!("iso-a-{run_id}");
+    let group_b = format!("iso-b-{run_id}");
+    driver
+        .ensure_indexes_for_group(&group_a)
+        .await
+        .expect("ensure_indexes_for_group A #1");
+    driver
+        .ensure_indexes_for_group(&group_a)
+        .await
+        .expect("ensure_indexes_for_group A #2");
+
+    let now = Utc::now();
+    let node_a = EntityNode {
+        uuid: Uuid::new_v4(),
+        group_id: group_a.clone(),
+        name: "AlphaEntity".to_string(),
+        labels: vec!["Entity".to_string()],
+        summary: "Group A entity".to_string(),
+        attributes: serde_json::json!({}),
+        name_embedding: None,
+        valid_at: now,
+        invalid_at: None,
+        created_at: now,
+        expired_at: None,
+    };
+    let node_b = EntityNode {
+        uuid: Uuid::new_v4(),
+        group_id: group_b.clone(),
+        name: "BetaEntity".to_string(),
+        labels: vec!["Entity".to_string()],
+        summary: "Group B entity".to_string(),
+        attributes: serde_json::json!({}),
+        name_embedding: None,
+        valid_at: now,
+        invalid_at: None,
+        created_at: now,
+        expired_at: None,
+    };
+    driver.save_entity(&node_a).await.expect("save node_a");
+    driver.save_entity(&node_b).await.expect("save node_b");
+
+    // Delete group A's isolated graph key and verify group B is completely unaffected
+    driver
+        .delete_group_graph(&group_a)
+        .await
+        .expect("delete_group_graph A");
+
+    assert!(
+        driver
+            .get_entity(&group_a, node_a.uuid)
+            .await
+            .expect("get node_a after delete")
+            .is_none()
+    );
+    let fetched_b = driver
+        .get_entity(&group_b, node_b.uuid)
+        .await
+        .expect("get node_b after deleting group_a")
+        .expect("group B entity must remain intact");
+    assert_eq!(fetched_b.name, "BetaEntity");
+
+    driver
+        .delete_group_graph(&group_b)
+        .await
+        .expect("delete_group_graph B");
+    driver.delete_graph().await.expect("delete_graph");
 }

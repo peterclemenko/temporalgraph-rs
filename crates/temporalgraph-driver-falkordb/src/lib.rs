@@ -3,21 +3,26 @@
 //! Executes parameterized OpenCypher queries via `GRAPH.QUERY`, enforces `group_id` isolation
 //! on all reads and writes, and creates property and fulltext indexes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use redis::Value as RedisValue;
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
 use temporalgraph_core::{
     CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource, EpisodicEdge,
     EpisodicNode, GraphDriver, Subgraph,
 };
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 fn default_graph_name() -> String {
     "temporalgraph".to_string()
+}
+
+fn default_vector_dimensions() -> usize {
+    1536
 }
 
 /// Configuration for connecting to FalkorDB over Redis/RESP.
@@ -28,6 +33,9 @@ pub struct FalkorDbConfig {
     /// Graph key name inside FalkorDB.
     #[serde(default = "default_graph_name")]
     pub graph_name: String,
+    /// Vector index dimensionality for `fact_embedding`.
+    #[serde(default = "default_vector_dimensions")]
+    pub vector_dimensions: usize,
 }
 
 impl Default for FalkorDbConfig {
@@ -35,6 +43,7 @@ impl Default for FalkorDbConfig {
         Self {
             url: "redis://127.0.0.1:6379".to_string(),
             graph_name: default_graph_name(),
+            vector_dimensions: default_vector_dimensions(),
         }
     }
 }
@@ -43,29 +52,72 @@ impl Default for FalkorDbConfig {
 pub struct FalkorDbDriver {
     conn: ConnectionManager,
     config: FalkorDbConfig,
+    indexed_graphs: RwLock<HashSet<String>>,
 }
 
 impl FalkorDbDriver {
-    /// Connects to FalkorDB using `config`.
+    /// Connects to FalkorDB using `config` with automatic reconnect/retry configuration
+    /// for concurrent search fan-out.
     pub async fn connect(config: FalkorDbConfig) -> Result<Self, CoreError> {
         let client = redis::Client::open(config.url.as_str())
             .map_err(|e| CoreError::Driver(format!("falkordb client error: {e}")))?;
-        let conn = ConnectionManager::new(client)
+        let mgr_cfg = ConnectionManagerConfig::new().set_number_of_retries(4);
+        let conn = ConnectionManager::new_with_config(client, mgr_cfg)
             .await
             .map_err(|e| CoreError::Driver(format!("falkordb connect error: {e}")))?;
-        Ok(Self { conn, config })
+        Ok(Self {
+            conn,
+            config,
+            indexed_graphs: RwLock::new(HashSet::new()),
+        })
     }
 
-    /// Creates property and fulltext indexes on the configured FalkorDB graph.
+    /// Returns the graph key for `group_id`, isolating each group's namespace.
+    pub fn graph_key_for_group(&self, group_id: &str) -> String {
+        format!("{}:{group_id}", self.config.graph_name)
+    }
+
+    /// Returns the OpenCypher index creation statements for `vector_dimensions`.
+    pub fn index_statements_for_dims(vector_dimensions: usize) -> Vec<String> {
+        vec![
+            "CREATE INDEX FOR (e:Episodic) ON (e.group_id, e.uuid)".to_string(),
+            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.uuid)".to_string(),
+            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.name)".to_string(),
+            "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.summary)".to_string(),
+            format!(
+                "CREATE VECTOR INDEX FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding) \
+                 OPTIONS {{ dimension: {vector_dimensions}, similarityFunction: 'cosine' }}"
+            ),
+        ]
+    }
+
+    /// Returns the OpenCypher index creation statements used by [`FalkorDbDriver::ensure_indexes`].
+    pub fn index_statements(&self) -> Vec<String> {
+        Self::index_statements_for_dims(self.config.vector_dimensions)
+    }
+
+    /// Creates property, fulltext, and vector indexes on the base FalkorDB graph.
     pub async fn ensure_indexes(&self) -> Result<(), CoreError> {
-        let stmts = [
-            "CREATE INDEX FOR (e:Episodic) ON (e.group_id, e.uuid)",
-            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.uuid)",
-            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.name)",
-            "CALL db.idx.fulltext.createNodeIndex('Entity', 'name', 'summary')",
-        ];
-        for stmt in stmts {
-            if let Err(err) = self.graph_query(stmt).await {
+        self.ensure_indexes_on(&self.config.graph_name).await
+    }
+
+    /// Creates property, fulltext, and vector indexes on the isolated graph key for `group_id`.
+    pub async fn ensure_indexes_for_group(&self, group_id: &str) -> Result<(), CoreError> {
+        let key = self.graph_key_for_group(group_id);
+        {
+            let guard = self.indexed_graphs.read().await;
+            if guard.contains(&key) {
+                return Ok(());
+            }
+        }
+        self.ensure_indexes_on(&key).await?;
+        self.indexed_graphs.write().await.insert(key);
+        Ok(())
+    }
+
+    async fn ensure_indexes_on(&self, graph_key: &str) -> Result<(), CoreError> {
+        for stmt in self.index_statements() {
+            if let Err(err) = self.graph_query_on(graph_key, &stmt).await {
                 let msg = err.to_string();
                 if !msg.contains("already indexed") && !msg.contains("already exists") {
                     return Err(err);
@@ -75,10 +127,52 @@ impl FalkorDbDriver {
         Ok(())
     }
 
-    async fn graph_query(&self, cypher: &str) -> Result<Vec<RedisValue>, CoreError> {
+    /// Deletes the isolated FalkorDB graph key for `group_id` (intended for test teardown).
+    pub async fn delete_group_graph(&self, group_id: &str) -> Result<(), CoreError> {
+        self.delete_graph_key(&self.graph_key_for_group(group_id))
+            .await
+    }
+
+    /// Deletes the base configured FalkorDB graph key (`GRAPH.DELETE`).
+    pub async fn delete_graph(&self) -> Result<(), CoreError> {
+        self.delete_graph_key(&self.config.graph_name).await
+    }
+
+    async fn delete_graph_key(&self, graph_key: &str) -> Result<(), CoreError> {
+        let mut conn = self.conn.clone();
+        let res: redis::RedisResult<RedisValue> = redis::cmd("GRAPH.DELETE")
+            .arg(graph_key)
+            .query_async(&mut conn)
+            .await;
+        if let Err(err) = res {
+            let msg = err.to_string();
+            if !msg.contains("not found") && !msg.contains("ERR") {
+                return Err(CoreError::Driver(format!(
+                    "falkordb GRAPH.DELETE error: {err}"
+                )));
+            }
+        }
+        self.indexed_graphs.write().await.remove(graph_key);
+        Ok(())
+    }
+
+    async fn graph_query_for_group(
+        &self,
+        group_id: &str,
+        cypher: &str,
+    ) -> Result<Vec<RedisValue>, CoreError> {
+        let key = self.graph_key_for_group(group_id);
+        self.graph_query_on(&key, cypher).await
+    }
+
+    async fn graph_query_on(
+        &self,
+        graph_key: &str,
+        cypher: &str,
+    ) -> Result<Vec<RedisValue>, CoreError> {
         let mut conn = self.conn.clone();
         let val: RedisValue = redis::cmd("GRAPH.QUERY")
-            .arg(&self.config.graph_name)
+            .arg(graph_key)
             .arg(cypher)
             .query_async(&mut conn)
             .await
@@ -128,15 +222,16 @@ fn redis_val_to_string(val: &RedisValue) -> Option<String> {
 fn extract_rows(resp: &[RedisValue]) -> Vec<Vec<RedisValue>> {
     // FalkorDB GRAPH.QUERY returns [header, rows, stats] (or [rows, stats] for writes).
     if resp.len() >= 3
-        && let RedisValue::Array(rows) = &resp[1] {
-            return rows
-                .iter()
-                .filter_map(|r| match r {
-                    RedisValue::Array(cols) => Some(cols.clone()),
-                    _ => None,
-                })
-                .collect();
-        }
+        && let RedisValue::Array(rows) = &resp[1]
+    {
+        return rows
+            .iter()
+            .filter_map(|r| match r {
+                RedisValue::Array(cols) => Some(cols.clone()),
+                _ => None,
+            })
+            .collect();
+    }
     Vec::new()
 }
 
@@ -246,12 +341,13 @@ impl GraphDriver for FalkorDbDriver {
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             driver_name: "falkordb".to_string(),
-            supports_vector_search: false,
+            supports_vector_search: true,
             supports_fulltext_search: true,
             supports_graph_traversal: true,
+            // Separate GRAPH.QUERY calls for invalidation + upsert are not cross-command atomic.
             supports_transactions: false,
             supports_batch_writes: false,
-            max_embedding_dims: None,
+            max_embedding_dims: Some(self.config.vector_dimensions),
         }
     }
 
@@ -294,7 +390,7 @@ impl GraphDriver for FalkorDbDriver {
             "MERGE (e:Episodic { group_id: $group_id, uuid: $uuid }) \
              SET e.valid_at = $valid_at, e.payload = $payload",
         )?;
-        self.graph_query(&q).await?;
+        self.graph_query_for_group(&episode.group_id, &q).await?;
         Ok(())
     }
 
@@ -310,7 +406,7 @@ impl GraphDriver for FalkorDbDriver {
             ],
             "MATCH (e:Episodic { group_id: $group_id, uuid: $uuid }) RETURN e.payload",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         let rows = extract_rows(&resp);
         match rows.first() {
             Some(cols) => Ok(Some(row_to_episode(cols)?)),
@@ -329,9 +425,9 @@ impl GraphDriver for FalkorDbDriver {
                 ("limit", serde_json::json!(limit)),
             ],
             "MATCH (e:Episodic { group_id: $group_id }) \
-             RETURN e.payload ORDER BY e.valid_at DESC LIMIT $limit",
+             RETURN e.payload ORDER BY e.valid_at DESC, e.uuid ASC LIMIT $limit",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
             .map(|cols| row_to_episode(cols))
@@ -352,7 +448,7 @@ impl GraphDriver for FalkorDbDriver {
             "MERGE (n:Entity { group_id: $group_id, uuid: $uuid }) \
              SET n.name = $name, n.name_lower = $name_lower, n.summary = $summary, n.payload = $payload",
         )?;
-        self.graph_query(&q).await?;
+        self.graph_query_for_group(&entity.group_id, &q).await?;
         Ok(())
     }
 
@@ -368,7 +464,7 @@ impl GraphDriver for FalkorDbDriver {
             ],
             "MATCH (n:Entity { group_id: $group_id, uuid: $uuid }) RETURN n.payload",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         match extract_rows(&resp).first() {
             Some(cols) => Ok(Some(row_to_entity(cols)?)),
             None => Ok(None),
@@ -388,7 +484,7 @@ impl GraphDriver for FalkorDbDriver {
             "MATCH (n:Entity { group_id: $group_id, name_lower: $name_lower }) \
              RETURN n.payload LIMIT 1",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         match extract_rows(&resp).first() {
             Some(cols) => Ok(Some(row_to_entity(cols)?)),
             None => Ok(None),
@@ -415,35 +511,54 @@ impl GraphDriver for FalkorDbDriver {
              MERGE (ep)-[r:MENTIONS { group_id: $group_id, uuid: $uuid }]->(ent) \
              SET r.valid_at = $valid_at",
         )?;
-        self.graph_query(&q).await?;
+        self.graph_query_for_group(&edge.group_id, &q).await?;
         Ok(())
     }
 
     async fn save_entity_edge(&self, edge: &EntityEdge) -> Result<(), CoreError> {
+        if let Some(emb) = &edge.fact_embedding {
+            if emb.len() != self.config.vector_dimensions {
+                return Err(CoreError::Driver(format!(
+                    "falkordb vector dimension mismatch: expected {}, got {}",
+                    self.config.vector_dimensions,
+                    emb.len()
+                )));
+            }
+            self.ensure_indexes_for_group(&edge.group_id).await?;
+        }
         let payload = serde_json::to_string(edge)?;
+        let mut params = vec![
+            ("group_id", serde_json::json!(edge.group_id)),
+            ("uuid", serde_json::json!(edge.uuid.to_string())),
+            (
+                "source_uuid",
+                serde_json::json!(edge.source_node_uuid.to_string()),
+            ),
+            (
+                "target_uuid",
+                serde_json::json!(edge.target_node_uuid.to_string()),
+            ),
+            ("name", serde_json::json!(edge.name)),
+            ("fact", serde_json::json!(edge.fact)),
+            ("valid_at", serde_json::json!(edge.valid_at.to_rfc3339())),
+            ("payload", serde_json::json!(payload)),
+        ];
+        let set_embedding = if let Some(emb) = &edge.fact_embedding {
+            params.push(("fact_embedding", serde_json::json!(emb)));
+            ", r.fact_embedding = vecf32($fact_embedding)"
+        } else {
+            ""
+        };
         let q = format_cypher_with_params(
-            &[
-                ("group_id", serde_json::json!(edge.group_id)),
-                ("uuid", serde_json::json!(edge.uuid.to_string())),
-                (
-                    "source_uuid",
-                    serde_json::json!(edge.source_node_uuid.to_string()),
-                ),
-                (
-                    "target_uuid",
-                    serde_json::json!(edge.target_node_uuid.to_string()),
-                ),
-                ("name", serde_json::json!(edge.name)),
-                ("fact", serde_json::json!(edge.fact)),
-                ("valid_at", serde_json::json!(edge.valid_at.to_rfc3339())),
-                ("payload", serde_json::json!(payload)),
-            ],
-            "MATCH (s:Entity { group_id: $group_id, uuid: $source_uuid }), \
-                   (t:Entity { group_id: $group_id, uuid: $target_uuid }) \
-             MERGE (s)-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->(t) \
-             SET r.name = $name, r.fact = $fact, r.valid_at = $valid_at, r.payload = $payload",
+            &params,
+            &format!(
+                "MATCH (s:Entity {{ group_id: $group_id, uuid: $source_uuid }}), \
+                       (t:Entity {{ group_id: $group_id, uuid: $target_uuid }}) \
+                 MERGE (s)-[r:RELATES_TO {{ group_id: $group_id, uuid: $uuid }}]->(t) \
+                 SET r.name = $name, r.fact = $fact, r.valid_at = $valid_at, r.payload = $payload{set_embedding}"
+            ),
         )?;
-        self.graph_query(&q).await?;
+        self.graph_query_for_group(&edge.group_id, &q).await?;
         Ok(())
     }
 
@@ -459,7 +574,7 @@ impl GraphDriver for FalkorDbDriver {
             ],
             "MATCH ()-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->() RETURN r.payload",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         match extract_rows(&resp).first() {
             Some(cols) => Ok(Some(row_to_entity_edge(cols)?)),
             None => Ok(None),
@@ -480,7 +595,7 @@ impl GraphDriver for FalkorDbDriver {
              WHERE s.uuid = $node_uuid OR t.uuid = $node_uuid \
              RETURN r.payload ORDER BY r.valid_at DESC",
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
             .map(|cols| row_to_entity_edge(cols))
@@ -508,7 +623,7 @@ impl GraphDriver for FalkorDbDriver {
              RETURN r.payload ORDER BY r.valid_at ASC"
         };
         let q = format_cypher_with_params(&params, cypher)?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
             .map(|cols| row_to_entity_edge(cols))
@@ -562,7 +677,7 @@ impl GraphDriver for FalkorDbDriver {
                  RETURN r.payload ORDER BY r.valid_at DESC LIMIT $limit",
             )?
         };
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         extract_rows(&resp)
             .iter()
             .map(|cols| row_to_entity_edge(cols))
@@ -571,11 +686,42 @@ impl GraphDriver for FalkorDbDriver {
 
     async fn search_edges_vector(
         &self,
-        _group_id: &str,
-        _embedding: &[f32],
-        _limit: usize,
+        group_id: &str,
+        embedding: &[f32],
+        limit: usize,
     ) -> Result<Vec<(EntityEdge, f32)>, CoreError> {
-        Ok(Vec::new())
+        if embedding.len() != self.config.vector_dimensions {
+            return Err(CoreError::Driver(format!(
+                "falkordb vector dimension mismatch: expected {}, got {}",
+                self.config.vector_dimensions,
+                embedding.len()
+            )));
+        }
+        self.ensure_indexes_for_group(group_id).await?;
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("limit", serde_json::json!(limit)),
+                ("embedding", serde_json::json!(embedding)),
+            ],
+            "CALL db.idx.vector.queryRelationships('RELATES_TO', 'fact_embedding', $limit, vecf32($embedding)) \
+             YIELD relationship, score \
+             WHERE relationship.group_id = $group_id \
+             RETURN relationship.payload, score",
+        )?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
+        let mut out = Vec::new();
+        for cols in extract_rows(&resp) {
+            let edge = row_to_entity_edge(&cols)?;
+            let distance = cols
+                .get(1)
+                .and_then(redis_val_to_string)
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0);
+            let similarity = (1.0 - distance).clamp(-1.0, 1.0);
+            out.push((edge, similarity));
+        }
+        Ok(out)
     }
 
     async fn get_subgraph(
@@ -585,6 +731,19 @@ impl GraphDriver for FalkorDbDriver {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
+        if max_hops == 0 {
+            let nodes = self
+                .get_entity(group_id, center_uuid)
+                .await?
+                .into_iter()
+                .collect();
+            return Ok(Subgraph {
+                group_id: group_id.to_string(),
+                nodes,
+                edges: Vec::new(),
+                episodes: Vec::new(),
+            });
+        }
         let hops = max_hops.clamp(1, 8);
         let q = format_cypher_with_params(
             &[
@@ -592,12 +751,12 @@ impl GraphDriver for FalkorDbDriver {
                 ("center_uuid", serde_json::json!(center_uuid.to_string())),
             ],
             &format!(
-                "MATCH (c:Entity {{ group_id: $group_id, uuid: $center_uuid }})-[r:RELATES_TO*1..{hops}]-(o:Entity {{ group_id: $group_id }}) \
-                 UNWIND r AS rel \
+                "MATCH p = (c:Entity {{ group_id: $group_id, uuid: $center_uuid }})-[:RELATES_TO*1..{hops}]-(o:Entity {{ group_id: $group_id }}) \
+                 UNWIND relationships(p) AS rel \
                  RETURN DISTINCT rel.payload"
             ),
         )?;
-        let resp = self.graph_query(&q).await?;
+        let resp = self.graph_query_for_group(group_id, &q).await?;
         let mut edges = Vec::new();
         let mut node_ids = BTreeSet::new();
         node_ids.insert(center_uuid);
@@ -641,5 +800,18 @@ mod tests {
         )
         .unwrap();
         assert!(q.starts_with(r#"CYPHER group_id="a\"b" MATCH"#));
+    }
+
+    #[test]
+    fn index_statements_include_group_uuid_and_fulltext() {
+        let stmts = FalkorDbDriver::index_statements_for_dims(768);
+        assert_eq!(stmts.len(), 5);
+        assert!(stmts.iter().any(|s| s.contains("ON (e.group_id, e.uuid)")));
+        assert!(stmts.iter().any(|s| s.contains("CREATE FULLTEXT INDEX")));
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("CREATE VECTOR INDEX") && s.contains("dimension: 768"))
+        );
     }
 }

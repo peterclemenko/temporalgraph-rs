@@ -154,10 +154,10 @@ impl InboundConsumerAdapter for KafkaConsumer {
                 let mut headers = HashMap::new();
                 if let Some(hdrs) = borrowed.headers() {
                     for h in hdrs.iter() {
-                        if let Some(val) = h.value {
-                            if let Ok(s) = std::str::from_utf8(val) {
-                                headers.insert(h.key.to_string(), s.to_string());
-                            }
+                        if let Some(val) = h.value
+                            && let Ok(s) = std::str::from_utf8(val)
+                        {
+                            headers.insert(h.key.to_string(), s.to_string());
                         }
                     }
                 }

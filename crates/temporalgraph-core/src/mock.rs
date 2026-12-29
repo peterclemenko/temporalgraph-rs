@@ -3,13 +3,14 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::driver::{DriverCapabilities, GraphDriver};
 use crate::error::CoreError;
 use crate::types::{EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, Subgraph};
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct GroupStore {
     episodes: HashMap<Uuid, EpisodicNode>,
     entities: HashMap<Uuid, EntityNode>,
@@ -29,12 +30,61 @@ impl InMemoryGraphDriver {
         Self::default()
     }
 
+    /// Serializes the entire in-memory store to JSON bytes for snapshot persistence.
+    pub fn export_snapshot_json(&self) -> Result<Vec<u8>, CoreError> {
+        let map: HashMap<String, &GroupStore> = HashMap::new();
+        let _ = map;
+        let snapshot: HashMap<String, GroupStoreSnapshot> = self
+            .groups
+            .iter()
+            .map(|entry| {
+                let g = entry.value();
+                (
+                    entry.key().clone(),
+                    GroupStoreSnapshot {
+                        episodes: g.episodes.clone(),
+                        entities: g.entities.clone(),
+                        episodic_edges: g.episodic_edges.clone(),
+                        entity_edges: g.entity_edges.clone(),
+                    },
+                )
+            })
+            .collect();
+        serde_json::to_vec(&snapshot).map_err(CoreError::from)
+    }
+
+    /// Restores an [`InMemoryGraphDriver`] from JSON bytes produced by [`Self::export_snapshot_json`].
+    pub fn from_snapshot_json(bytes: &[u8]) -> Result<Self, CoreError> {
+        let snapshot: HashMap<String, GroupStoreSnapshot> = serde_json::from_slice(bytes)?;
+        let groups = DashMap::new();
+        for (k, v) in snapshot {
+            groups.insert(
+                k,
+                GroupStore {
+                    episodes: v.episodes,
+                    entities: v.entities,
+                    episodic_edges: v.episodic_edges,
+                    entity_edges: v.entity_edges,
+                },
+            );
+        }
+        Ok(Self { groups })
+    }
+
     /// Returns the total number of stored [`EntityEdge`]s in `group_id` (including invalidated).
     pub fn total_entity_edges(&self, group_id: &str) -> usize {
         self.groups
             .get(group_id)
             .map_or(0, |g| g.entity_edges.len())
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GroupStoreSnapshot {
+    episodes: HashMap<Uuid, EpisodicNode>,
+    entities: HashMap<Uuid, EntityNode>,
+    episodic_edges: HashMap<Uuid, EpisodicEdge>,
+    entity_edges: HashMap<Uuid, EntityEdge>,
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -344,11 +394,14 @@ impl GraphDriver for InMemoryGraphDriver {
 
         if group.entities.contains_key(&center_uuid) {
             visited_nodes.insert(center_uuid);
-            queue.push_back((center_uuid, 0));
+            if max_hops > 0 {
+                queue.push_back((center_uuid, 0));
+            }
         }
 
+        let hops = max_hops.clamp(1, 8);
         while let Some((current_uuid, depth)) = queue.pop_front() {
-            if depth >= max_hops {
+            if depth >= hops {
                 continue;
             }
             for edge in group.entity_edges.values() {

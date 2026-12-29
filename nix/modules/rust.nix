@@ -41,6 +41,15 @@
     {
       rust-project.src = workspaceSrc;
 
+      rust-project.crates = {
+        temporalgraph-events.crane.args = {
+          inherit (commonArgs) nativeBuildInputs buildInputs;
+        };
+        temporalgraph-server.crane.args = {
+          inherit (commonArgs) nativeBuildInputs buildInputs;
+        };
+      };
+
       packages = {
         default = mkServerPkg "temporalgraph-server" "rest,mcp-stdio";
         server-grafeo = mkServerPkg "temporalgraph-server-grafeo" "grafeo,rest,mcp-stdio,mcp-http";

@@ -7,6 +7,7 @@
 //! remains green and testable.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -57,15 +58,58 @@ impl Default for GrafeoConfig {
 pub struct GrafeoDriver {
     config: GrafeoConfig,
     backing: InMemoryGraphDriver,
+    persist_lock: Mutex<()>,
 }
 
 impl GrafeoDriver {
     /// Opens a [`GrafeoDriver`] with `config`.
+    ///
+    /// When `config.data_dir` is set, loads any existing `snapshot.json` from that directory
+    /// and persists subsequent mutations atomically to disk.
     pub fn open(config: GrafeoConfig) -> Result<Self, CoreError> {
+        let backing = if let Some(ref dir) = config.data_dir {
+            if !config.read_only {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| CoreError::Driver(format!("grafeo create data_dir error: {e}")))?;
+            }
+            let snapshot_path = dir.join("snapshot.json");
+            if snapshot_path.exists() {
+                let bytes = std::fs::read(&snapshot_path)
+                    .map_err(|e| CoreError::Driver(format!("grafeo read snapshot error: {e}")))?;
+                InMemoryGraphDriver::from_snapshot_json(&bytes)?
+            } else {
+                InMemoryGraphDriver::new()
+            }
+        } else {
+            InMemoryGraphDriver::new()
+        };
+
         Ok(Self {
             config,
-            backing: InMemoryGraphDriver::new(),
+            backing,
+            persist_lock: Mutex::new(()),
         })
+    }
+
+    fn persist_if_configured(&self) -> Result<(), CoreError> {
+        let Some(ref dir) = self.config.data_dir else {
+            return Ok(());
+        };
+        if self.config.read_only {
+            return Ok(());
+        }
+        let _guard = self
+            .persist_lock
+            .lock()
+            .map_err(|e| CoreError::Driver(format!("grafeo persist lock poisoned: {e}")))?;
+        let bytes = self.backing.export_snapshot_json()?;
+        let tmp_path = dir.join("snapshot.json.tmp");
+        let final_path = dir.join("snapshot.json");
+        std::fs::write(&tmp_path, bytes)
+            .map_err(|e| CoreError::Driver(format!("grafeo write snapshot error: {e}")))?;
+        std::fs::rename(&tmp_path, &final_path)
+            .map_err(|e| CoreError::Driver(format!("grafeo rename snapshot error: {e}")))?;
+        Ok(())
     }
 
     /// Returns the driver configuration.
@@ -96,7 +140,8 @@ impl GraphDriver for GrafeoDriver {
         if self.config.read_only {
             return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
         }
-        self.backing.save_episode(episode).await
+        self.backing.save_episode(episode).await?;
+        self.persist_if_configured()
     }
 
     async fn get_episode(
@@ -119,7 +164,8 @@ impl GraphDriver for GrafeoDriver {
         if self.config.read_only {
             return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
         }
-        self.backing.save_entity(entity).await
+        self.backing.save_entity(entity).await?;
+        self.persist_if_configured()
     }
 
     async fn get_entity(
@@ -142,14 +188,16 @@ impl GraphDriver for GrafeoDriver {
         if self.config.read_only {
             return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
         }
-        self.backing.save_episodic_edge(edge).await
+        self.backing.save_episodic_edge(edge).await?;
+        self.persist_if_configured()
     }
 
     async fn save_entity_edge(&self, edge: &EntityEdge) -> Result<(), CoreError> {
         if self.config.read_only {
             return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
         }
-        self.backing.save_entity_edge(edge).await
+        self.backing.save_entity_edge(edge).await?;
+        self.persist_if_configured()
     }
 
     async fn get_entity_edge(
@@ -192,7 +240,8 @@ impl GraphDriver for GrafeoDriver {
         }
         self.backing
             .invalidate_edge(group_id, edge_uuid, invalid_at, expired_at)
-            .await
+            .await?;
+        self.persist_if_configured()
     }
 
     async fn search_edges_text(

@@ -1,50 +1,73 @@
-A template Rust project with fully functional and no-frills Nix support, as well as builtin VSCode configuration to get IDE experience without any manual setup (just [install direnv](https://nixos.asia/en/direnv), open in VSCode and accept the suggestions). It uses [crane](https://crane.dev/), via [rust-flake](https://github.com/juspay/rust-flake).
+# temporalgraph-rs
 
-> [!NOTE]
-> If you are looking for the original template based on [this blog post](https://srid.ca/rust-nix)'s use of `crate2nix`, browse from [this tag](https://github.com/srid/rust-nix-template/tree/crate2nix). The evolution of this template can be gleaned from [releases](https://github.com/Ghost-Nix-Syndicate/rust-nix-template/releases).
+Bi-temporal knowledge graph engine in Rust with pluggable graph backends, OpenAI-compatible LLM extraction/embeddings, REST (`/v1`) and MCP (`stdio` / HTTP) servers, and event-driven broker ingestion.
 
-## Usage
+## Requirements
 
-You can use [omnix](https://omnix.page/om/init.html)[^omnix] to initialize this template:
-```
-nix run nixpkgs#omnix -- init github:Ghost-Nix-Syndicate/rust-nix-template -o ~/my-rust-project
-```
+- **Rust toolchain**: `rustc >= 1.99.0` (required by `grafeo-core` / `grafeo-common` `0.6.2` when building `grafeo` or `--features all-backends`).
+- **Nix (optional)**: `nix develop` provides the pinned Rust toolchain, `just`, `cmake`, `pkg-config`, `openssl`, `protobuf`, `zlib`, `podman`, and pre-commit hooks.
+- **Containers**: Rootless `podman` (or `docker`) with `docker.io` unqualified search registry configured (see `config/containers-registries.conf` and `nix/modules/devshell.nix`).
 
-[^omnix]: If initializing manually, make sure to:
-    - Change `name` in Cargo.toml.
-    - Run `cargo generate-lockfile` in the nix shelld
+## Backend `DriverCapabilities` Matrix (`v0.1.0`)
 
-## Adapting this template
+| Backend | `supports_vector_search` | `supports_fulltext_search` | `supports_graph_traversal` | `supports_transactions` | `supports_batch_writes` | `max_embedding_dims` | Notes |
+| --- | :---: | :---: | :---: | :---: | :---: | --- | --- |
+| `neo4j` | `true` | `true` | `true` | `true` | `true` | `Some(vector_dimensions)` (default `1536`) | Native Cypher vector + fulltext indexes; atomic `apply_edge_delta` Bolt transaction. |
+| `falkordb` | `true` | `true` | `true` | `false` | `false` | `Some(vector_dimensions)` (default `1536`) | Native `RELATES_TO.fact_embedding` vector index (`vecf32` / `db.idx.vector.queryRelationships`) + `group_id` graph-key isolation. Separate `GRAPH.QUERY` calls are not cross-command atomic. |
+| `dgraph` | `false` | `true` | `true` | `true` | `true` | `None` | Uses DQL fulltext/term filtering + Rust-side RRF fusion (no native vector predicate in `v0.1.0`). |
+| `grafeo` | `true`* | `true`* | `true`* | `false` | `false` | `None` | *Configurable via `GrafeoConfig`. Backed by `InMemoryGraphDriver` in `v0.1.0` (`grafeo-core` `0.6.2` low-level primitives are gated behind `experimental-grafeo-core`). |
 
-- There are two CI workflows, and one of them uses Nix which is slower (unless you configure a cache) than the other one based on rustup. Pick one or the other depending on your trade-offs.
+- **`get_subgraph` `max_hops` semantics**: Across all four backends and `InMemoryGraphDriver`, `max_hops == 0` returns only the `center_uuid` node (if present) with zero edges, and `max_hops >= 1` is clamped to `1..=8`.
+- **`list_episodes` ordering**: All backends order episodes by `valid_at DESC` with deterministic `uuid ASC` tie-breaking.
 
-## Development (Flakes)
+## Quick Start
 
-This repo uses [Flakes](https://nixos.asia/en/flakes) from the get-go.
+### Build & Unit Tests
 
 ```bash
-# Dev shell
+# Enter Nix devshell (provides rustc >= 1.99.0, cmake, pkg-config, openssl, just, podman)
 nix develop
 
-# or run via cargo
-nix develop -c cargo run
+# Workspace clippy across all backends
+cargo clippy --workspace --all-targets --features all-backends -- -D warnings
 
-# build
-nix build
+# Core, LLM, and HTTP unit/integration tests
+cargo test -p temporalgraph-core -p temporalgraph-llm -p temporalgraph-http
+
+# Event broker bridge tests (requires cmake + pkg-config for rdkafka-sys)
+cargo test -p temporalgraph-events --features all-brokers
 ```
 
-We also provide a [`justfile`](https://just.systems/) for Makefile'esque commands to be run inside of the devShell.
+### Backend Integration Matrix
 
-## Tips
+Each containerized recipe binds ephemeral loopback host ports (`-p 127.0.0.1::...`), discovers the assigned port via `podman port`, polls readiness, runs the shared `temporalgraph-core` contract suite, and removes the container and temp directory on `EXIT`:
 
-- Run `nix flake update` to update all flake inputs.
-- Run `nix --accept-flake-config run github:juspay/omnix ci` to build _all_ outputs.
-- [pre-commit] hooks will automatically be setup in Nix shell. You can also run `pre-commit run -a` manually to run the hooks (e.g.: to autoformat the project tree using `rustfmt`, `nixpkgs-fmt`, etc.).
+```bash
+# Run all four backends sequentially (grafeo, neo4j, falkordb, dgraph)
+just test-integration-all
 
-## Discussion
+# Or run a single backend
+just test-integration-grafeo
+just test-integration-neo4j
+just test-integration-falkordb
+just test-integration-dgraph
+```
 
-- [Zulip](https://nixos.zulipchat.com/#narrow/stream/413950-nix)
+Override `NEO4J_URI`, `FALKORDB_URL`, or `DGRAPH_ADDR` to run against an already-running instance instead of launching an ephemeral container.
 
-## See Also
+### Running the Server
 
-- [nixos.wiki: Packaging Rust projects with nix](https://nixos.wiki/wiki/Rust#Packaging_Rust_projects_with_nix)
+```bash
+# REST + MCP stdio using config/temporalgraph.ron (defaults to InMemory backend)
+cargo run -p temporalgraph-server -- --config config/temporalgraph.ron serve
+```
+
+> [!NOTE]
+> In `mcp-stdio` mode, all `tracing` logs are routed strictly to `stderr` so `stdout` remains clean for JSON-RPC frames.
+
+### Nix Checks & Packaging
+
+```bash
+nix flake check
+nix build .#default
+```

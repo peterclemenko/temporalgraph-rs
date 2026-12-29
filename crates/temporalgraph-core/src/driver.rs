@@ -66,7 +66,8 @@ pub trait GraphDriver: Send + Sync {
         uuid: Uuid,
     ) -> Result<Option<EpisodicNode>, CoreError>;
 
-    /// Lists up to `limit` [`EpisodicNode`]s in `group_id`, ordered most-recent first.
+    /// Lists up to `limit` [`EpisodicNode`]s in `group_id`, ordered by `valid_at` descending
+    /// with deterministic `uuid` ascending tie-breaking.
     async fn list_episodes(
         &self,
         group_id: &str,
@@ -145,6 +146,9 @@ pub trait GraphDriver: Send + Sync {
 
     /// Extracts a [`Subgraph`] up to `max_hops` from `center_uuid` in `group_id`,
     /// optionally filtered to facts valid at `as_of`.
+    ///
+    /// When `max_hops == 0`, returns only `center_uuid` (if present) with no edges.
+    /// Values `>= 1` are clamped to `1..=8`.
     async fn get_subgraph(
         &self,
         group_id: &str,

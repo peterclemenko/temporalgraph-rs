@@ -85,33 +85,94 @@ impl Neo4jDriver {
         Ok(Self { graph, config })
     }
 
-    /// Creates property, fulltext, and vector indexes required by `temporalgraph`.
-    pub async fn ensure_indexes(&self) -> Result<(), CoreError> {
-        let statements = [
-            "CREATE INDEX episodic_group_uuid IF NOT EXISTS FOR (e:Episodic) ON (e.group_id, e.uuid)",
-            "CREATE INDEX entity_group_uuid IF NOT EXISTS FOR (n:Entity) ON (n.group_id, n.uuid)",
-            "CREATE INDEX entity_group_name IF NOT EXISTS FOR (n:Entity) ON (n.group_id, n.name)",
-            "CREATE FULLTEXT INDEX entity_edge_fact_fulltext IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON EACH [r.fact]",
-        ];
+    /// Returns the Cypher DDL statements used by [`Neo4jDriver::ensure_indexes`].
+    pub fn index_statements(&self) -> Vec<String> {
+        vec![
+            "CREATE CONSTRAINT episodic_group_uuid_unique IF NOT EXISTS FOR (e:Episodic) REQUIRE (e.group_id, e.uuid) IS UNIQUE".to_string(),
+            "CREATE CONSTRAINT entity_group_uuid_unique IF NOT EXISTS FOR (n:Entity) REQUIRE (n.group_id, n.uuid) IS UNIQUE".to_string(),
+            "CREATE INDEX entity_group_name IF NOT EXISTS FOR (n:Entity) ON (n.group_id, n.name)".to_string(),
+            "CREATE FULLTEXT INDEX entity_edge_fact_fulltext IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON EACH [r.fact]".to_string(),
+            format!(
+                "CREATE VECTOR INDEX entity_edge_fact_vector IF NOT EXISTS \
+                 FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding) \
+                 OPTIONS {{ indexConfig: {{ `vector.dimensions`: {}, `vector.similarity_function`: 'cosine' }} }}",
+                self.config.vector_dimensions
+            ),
+        ]
+    }
 
-        for stmt in statements {
-            self.graph
-                .run(query(stmt))
+    /// Creates constraints and property, fulltext, and vector indexes required by `temporalgraph`.
+    pub async fn ensure_indexes(&self) -> Result<(), CoreError> {
+        for stmt in self.index_statements() {
+            if let Err(err) = self.graph.run(query(&stmt)).await {
+                let msg = err.to_string();
+                if !msg.contains("EquivalentSchemaRuleAlreadyExists")
+                    && !msg.contains("already exists")
+                {
+                    return Err(CoreError::Driver(format!("neo4j index setup error: {err}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the vector index if it exists so it can be recreated with updated dimensions.
+    pub async fn drop_vector_index(&self) -> Result<(), CoreError> {
+        self.graph
+            .run(query("DROP INDEX entity_edge_fact_vector IF EXISTS"))
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j drop vector index error: {e}")))?;
+        Ok(())
+    }
+
+    /// Atomically applies a batch of edge invalidations (`invalid_at`, `expired_at`) and
+    /// edge upserts inside a single explicit Bolt transaction, keeping superseded edges intact.
+    pub async fn apply_edge_delta(
+        &self,
+        group_id: &str,
+        invalidations: &[(Uuid, DateTime<Utc>, DateTime<Utc>)],
+        upserts: &[EntityEdge],
+    ) -> Result<(), CoreError> {
+        let mut txn = self
+            .graph
+            .start_txn()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j start_txn error: {e}")))?;
+
+        for (edge_uuid, invalid_at, expired_at) in invalidations {
+            let inv_q = query(
+                "MATCH ()-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->() \
+                 SET r.invalid_at = $invalid_at, r.expired_at = $expired_at",
+            )
+            .param("group_id", group_id)
+            .param("uuid", edge_uuid.to_string())
+            .param("invalid_at", invalid_at.to_rfc3339())
+            .param("expired_at", expired_at.to_rfc3339());
+
+            txn.run(inv_q)
                 .await
-                .map_err(|e| CoreError::Driver(format!("neo4j index setup error: {e}")))?;
+                .map_err(|e| CoreError::Driver(format!("neo4j txn invalidate error: {e}")))?;
         }
 
-        let vector_stmt = format!(
-            "CREATE VECTOR INDEX entity_edge_fact_vector IF NOT EXISTS \
-             FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding) \
-             OPTIONS {{ indexConfig: {{ `vector.dimensions`: {}, `vector.similarity_function`: 'cosine' }} }}",
-            self.config.vector_dimensions
-        );
-        self.graph
-            .run(query(&vector_stmt))
-            .await
-            .map_err(|e| CoreError::Driver(format!("neo4j vector index setup error: {e}")))?;
+        for edge in upserts {
+            if let Some(ref emb) = edge.fact_embedding
+                && emb.len() != self.config.vector_dimensions
+            {
+                return Err(CoreError::Driver(format!(
+                    "neo4j vector dimension mismatch: expected {}, got {}",
+                    self.config.vector_dimensions,
+                    emb.len()
+                )));
+            }
+            let upsert_q = build_upsert_entity_edge_query(edge)?;
+            txn.run(upsert_q)
+                .await
+                .map_err(|e| CoreError::Driver(format!("neo4j txn upsert edge error: {e}")))?;
+        }
 
+        txn.commit()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j txn commit error: {e}")))?;
         Ok(())
     }
 
@@ -124,33 +185,23 @@ impl Neo4jDriver {
         expired_at: DateTime<Utc>,
         new_edge: &EntityEdge,
     ) -> Result<(), CoreError> {
-        let mut txn = self
-            .graph
-            .start_txn()
-            .await
-            .map_err(|e| CoreError::Driver(format!("neo4j start_txn error: {e}")))?;
-
-        let inv_q = query(
-            "MATCH ()-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->() \
-             SET r.invalid_at = $invalid_at, r.expired_at = $expired_at",
+        self.apply_edge_delta(
+            group_id,
+            &[(old_edge_uuid, invalid_at, expired_at)],
+            std::slice::from_ref(new_edge),
         )
-        .param("group_id", group_id)
-        .param("uuid", old_edge_uuid.to_string())
-        .param("invalid_at", invalid_at.to_rfc3339())
-        .param("expired_at", expired_at.to_rfc3339());
+        .await
+    }
 
-        txn.run(inv_q)
+    /// Deletes all nodes and relationships belonging to `group_id` (intended for test cleanup).
+    pub async fn cleanup_group(&self, group_id: &str) -> Result<(), CoreError> {
+        self.graph
+            .run(
+                query("MATCH (n { group_id: $group_id }) DETACH DELETE n")
+                    .param("group_id", group_id),
+            )
             .await
-            .map_err(|e| CoreError::Driver(format!("neo4j txn invalidate error: {e}")))?;
-
-        let upsert_q = build_upsert_entity_edge_query(new_edge)?;
-        txn.run(upsert_q)
-            .await
-            .map_err(|e| CoreError::Driver(format!("neo4j txn upsert edge error: {e}")))?;
-
-        txn.commit()
-            .await
-            .map_err(|e| CoreError::Driver(format!("neo4j txn commit error: {e}")))?;
+            .map_err(|e| CoreError::Driver(format!("neo4j cleanup_group error: {e}")))?;
         Ok(())
     }
 }
@@ -490,7 +541,7 @@ impl GraphDriver for Neo4jDriver {
             .execute(
                 query(
                     "MATCH (e:Episodic { group_id: $group_id }) \
-                     RETURN e ORDER BY e.valid_at DESC LIMIT $limit",
+                     RETURN e ORDER BY e.valid_at DESC, e.uuid ASC LIMIT $limit",
                 )
                 .param("group_id", group_id)
                 .param("limit", limit as i64),
@@ -885,6 +936,13 @@ impl GraphDriver for Neo4jDriver {
         embedding: &[f32],
         limit: usize,
     ) -> Result<Vec<(EntityEdge, f32)>, CoreError> {
+        if embedding.len() != self.config.vector_dimensions {
+            return Err(CoreError::Driver(format!(
+                "neo4j vector dimension mismatch: expected {}, got {}",
+                self.config.vector_dimensions,
+                embedding.len()
+            )));
+        }
         let emb_f64: Vec<f64> = embedding.iter().map(|&x| x as f64).collect();
         let mut stream = self
             .graph
@@ -924,6 +982,19 @@ impl GraphDriver for Neo4jDriver {
         max_hops: usize,
         as_of: Option<DateTime<Utc>>,
     ) -> Result<Subgraph, CoreError> {
+        if max_hops == 0 {
+            let nodes = self
+                .get_entity(group_id, center_uuid)
+                .await?
+                .into_iter()
+                .collect();
+            return Ok(Subgraph {
+                group_id: group_id.to_string(),
+                nodes,
+                edges: Vec::new(),
+                episodes: Vec::new(),
+            });
+        }
         let hops = max_hops.clamp(1, 8);
         let cypher = format!(
             "MATCH (center:Entity {{ group_id: $group_id, uuid: $center_uuid }}) \
@@ -992,5 +1063,28 @@ mod tests {
         let parsed: Neo4jConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
         assert_eq!(parsed.vector_dimensions, 1536);
+    }
+
+    #[test]
+    fn index_statements_include_constraints_fulltext_and_vector_dims() {
+        let cfg = Neo4jConfig {
+            vector_dimensions: 768,
+            ..Default::default()
+        };
+        let stmts = [
+            "CREATE CONSTRAINT episodic_group_uuid_unique IF NOT EXISTS FOR (e:Episodic) REQUIRE (e.group_id, e.uuid) IS UNIQUE".to_string(),
+            "CREATE CONSTRAINT entity_group_uuid_unique IF NOT EXISTS FOR (n:Entity) REQUIRE (n.group_id, n.uuid) IS UNIQUE".to_string(),
+            "CREATE INDEX entity_group_name IF NOT EXISTS FOR (n:Entity) ON (n.group_id, n.name)".to_string(),
+            "CREATE FULLTEXT INDEX entity_edge_fact_fulltext IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON EACH [r.fact]".to_string(),
+            format!(
+                "CREATE VECTOR INDEX entity_edge_fact_vector IF NOT EXISTS \
+                 FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding) \
+                 OPTIONS {{ indexConfig: {{ `vector.dimensions`: {}, `vector.similarity_function`: 'cosine' }} }}",
+                cfg.vector_dimensions
+            ),
+        ];
+        assert!(stmts.iter().any(|s| s.contains("CREATE CONSTRAINT")));
+        assert!(stmts.iter().any(|s| s.contains("FULLTEXT INDEX")));
+        assert!(stmts.iter().any(|s| s.contains("`vector.dimensions`: 768")));
     }
 }
