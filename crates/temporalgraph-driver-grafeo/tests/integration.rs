@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use temporalgraph_core::GraphDriver;
 use temporalgraph_core::test_support::{
-    run_capability_honesty_suite, run_concurrency_contract_suite, run_differential_parity_suite,
-    run_driver_contract_suite, run_edge_case_contract_suite, run_graphiti_feature_suite,
-    run_persistence_reopen_suite,
+    ContractMockLlm, run_capability_honesty_suite, run_concurrency_contract_suite,
+    run_differential_parity_suite, run_driver_contract_suite, run_edge_case_contract_suite,
+    run_episodic_temporal_suite, run_graphiti_feature_suite, run_persistence_reopen_suite,
 };
 use temporalgraph_driver_grafeo::{GrafeoConfig, GrafeoDriver};
 use uuid::Uuid;
@@ -95,4 +95,96 @@ async fn grafeo_differential_parity_suite() {
     let guard = TempDirGuard::new("diff");
     let driver = open_grafeo(guard.path());
     run_differential_parity_suite(driver).await;
+}
+
+#[tokio::test]
+async fn grafeo_episodic_temporal_suite() {
+    use chrono::{TimeZone, Utc};
+    use temporalgraph_core::{EpisodeInput, EpisodeSource, SearchQuery, TemporalEngine};
+
+    let guard = TempDirGuard::new("episodic");
+    let dir = guard.path();
+
+    let driver = open_grafeo(dir.clone());
+    run_episodic_temporal_suite(driver.clone()).await;
+
+    // Additional reopen check verifying invalidated edges + as_of + tx_as_of survive drop & reopen.
+    let group_id = format!("grafeo-reopen-tx-{}", Uuid::new_v4());
+    let dt = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap();
+    let tx_before_backfill;
+    let old_edge_uuid;
+    {
+        let llm = Arc::new(ContractMockLlm::new(driver.clone(), vec![group_id.clone()]));
+        let engine = TemporalEngine::new(driver.clone(), llm);
+        engine
+            .ingest_episode(EpisodeInput {
+                uuid: None,
+                tenant_id: Some("t".to_string()),
+                group_id: group_id.clone(),
+                name: "ep1".to_string(),
+                source: EpisodeSource::Message,
+                source_description: "hr".to_string(),
+                content: "Alice | WORKS_AT | Acme | Alice works at Acme".to_string(),
+                reference_time: dt(2024, 1, 15),
+            })
+            .await
+            .expect("ingest ep1");
+        let alice = driver
+            .find_entity_by_name(&group_id, "Alice")
+            .await
+            .expect("find Alice")
+            .expect("Alice exists");
+        old_edge_uuid = driver
+            .get_entity_edges(&group_id, alice.uuid)
+            .await
+            .expect("Alice edges")[0]
+            .uuid;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tx_before_backfill = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        engine
+            .ingest_episode(EpisodeInput {
+                uuid: None,
+                tenant_id: Some("t".to_string()),
+                group_id: group_id.clone(),
+                name: "ep2".to_string(),
+                source: EpisodeSource::Message,
+                source_description: "hr".to_string(),
+                content: "Alice | WORKS_AT | Globex | Alice works at Globex".to_string(),
+                reference_time: dt(2024, 6, 1),
+            })
+            .await
+            .expect("ingest ep2");
+
+        drop(engine);
+        drop(driver);
+    }
+
+    let reopened = open_grafeo(dir);
+    let old_edge = reopened
+        .get_entity_edge(&group_id, old_edge_uuid)
+        .await
+        .expect("get old_edge after reopen")
+        .expect("old_edge survived");
+    assert_eq!(old_edge.invalid_at, Some(dt(2024, 6, 1)));
+    assert!(old_edge.expired_at.is_some());
+
+    let llm2 = Arc::new(ContractMockLlm::new(
+        reopened.clone(),
+        vec![group_id.clone()],
+    ));
+    let engine2 = TemporalEngine::new(reopened, llm2);
+
+    let mut q_as_of = SearchQuery::new(&group_id, "Alice works");
+    q_as_of.as_of = Some(dt(2024, 3, 1));
+    let res_as_of = engine2.search(q_as_of).await.expect("as_of after reopen");
+    assert_eq!(res_as_of[0].edge.fact, "Alice works at Acme");
+
+    let mut q_tx = SearchQuery::new(&group_id, "Alice works");
+    q_tx.as_of = Some(dt(2024, 2, 1));
+    q_tx.tx_as_of = Some(tx_before_backfill);
+    let res_tx = engine2.search(q_tx).await.expect("tx_as_of after reopen");
+    assert_eq!(res_tx.len(), 1);
+    assert_eq!(res_tx[0].edge.fact, "Alice works at Acme");
 }

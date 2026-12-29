@@ -6,7 +6,7 @@ use chrono::{TimeZone, Utc};
 use temporalgraph_core::test_support::{
     ContractMockLlm, run_capability_honesty_suite, run_concurrency_contract_suite,
     run_differential_parity_suite, run_driver_contract_suite, run_edge_case_contract_suite,
-    run_graphiti_feature_suite,
+    run_episodic_temporal_suite, run_graphiti_feature_suite,
 };
 use temporalgraph_core::{EpisodeInput, EpisodeSource, GraphDriver, SearchQuery, TemporalEngine};
 use temporalgraph_driver_dgraph::{DgraphConfig, DgraphDriver};
@@ -68,6 +68,13 @@ async fn dgraph_graphiti_feature_suite() {
 async fn dgraph_differential_parity_suite() {
     let driver = connect_dgraph().await;
     run_differential_parity_suite(driver).await;
+}
+
+#[tokio::test]
+#[ignore = "requires running Dgraph Alpha instance (set DGRAPH_ADDR)"]
+async fn dgraph_episodic_temporal_suite() {
+    let driver = connect_dgraph().await;
+    run_episodic_temporal_suite(driver).await;
 }
 
 #[tokio::test]

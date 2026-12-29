@@ -1599,6 +1599,343 @@ pub async fn run_differential_parity_suite<D: GraphDriver + 'static>(driver: Arc
     );
 }
 
+/// Focused episodic & bi-temporal test suite covering:
+/// - Explicit UUID replay idempotency (`deduplicated == true`, zero duplicate edges)
+/// - `EpisodeSource` variant round-tripping (`Message`, `Json`, `Text`)
+/// - Out-of-order ingestion, `valid_at DESC` timeline, and `uuid ASC` tie-breaking
+/// - Half-open valid-time `as_of` boundaries (`[valid_at, invalid_at)`)
+/// - Transaction-time `tx_as_of` audit (late-arriving backfill excluded before `tx_cutoff`)
+/// - Contradiction superseding, `include_invalid: false/true` parity, idempotent `invalidate_edge`
+/// - `group_id` isolation, Unicode/nested-JSON attributes, and `limit = 0` edge cases
+pub async fn run_episodic_temporal_suite<D: GraphDriver + 'static>(driver: Arc<D>) {
+    driver.health_check().await.expect("driver health_check");
+    let run_id = Uuid::new_v4();
+    let group_a = format!("ep-temp-a-{run_id}");
+    let group_b = format!("ep-temp-b-{run_id}");
+
+    let llm = Arc::new(ContractMockLlm::new(
+        driver.clone(),
+        vec![group_a.clone(), group_b.clone()],
+    ));
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    // 1. EpisodeSource round-tripping (Message, Json, Text) & UUID idempotent replay
+    let ep_msg_id = Uuid::new_v4();
+    let ep_msg_input = EpisodeInput {
+        uuid: Some(ep_msg_id),
+        tenant_id: Some("ep-t1".to_string()),
+        group_id: group_a.clone(),
+        name: "ep-message".to_string(),
+        source: EpisodeSource::Message,
+        source_description: "chat".to_string(),
+        content: "Alice | WORKS_AT | Acme | Alice works at Acme".to_string(),
+        reference_time: dt(2024, 1, 15),
+    };
+    let first = engine
+        .ingest_episode(ep_msg_input.clone())
+        .await
+        .expect("ingest Message");
+    assert!(!first.deduplicated);
+    assert_eq!(first.edges_created, 1);
+
+    let replay = engine
+        .ingest_episode(ep_msg_input)
+        .await
+        .expect("replay Message");
+    assert!(replay.deduplicated);
+
+    let alice = driver
+        .find_entity_by_name(&group_a, "Alice")
+        .await
+        .expect("find Alice")
+        .expect("Alice exists");
+    let acme_edges = driver
+        .get_entity_edges(&group_a, alice.uuid)
+        .await
+        .expect("Alice edges");
+    assert_eq!(acme_edges.len(), 1);
+    let acme_edge_uuid = acme_edges[0].uuid;
+
+    let ep_json_id = Uuid::new_v4();
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: Some(ep_json_id),
+            tenant_id: Some("ep-t1".to_string()),
+            group_id: group_a.clone(),
+            name: "ep-json".to_string(),
+            source: EpisodeSource::Json,
+            source_description: "webhook".to_string(),
+            content: "Acme | BASED_IN | Austin | Acme is based in Austin".to_string(),
+            reference_time: dt(2024, 2, 1),
+        })
+        .await
+        .expect("ingest Json");
+
+    let ep_text_id = Uuid::new_v4();
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: Some(ep_text_id),
+            tenant_id: Some("ep-t1".to_string()),
+            group_id: group_a.clone(),
+            name: "ep-text".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "doc".to_string(),
+            content: "Bob | ADVISES | Acme | Bob advises Acme".to_string(),
+            reference_time: dt(2024, 3, 1),
+        })
+        .await
+        .expect("ingest Text");
+
+    assert_eq!(
+        driver
+            .get_episode(&group_a, ep_msg_id)
+            .await
+            .expect("get msg")
+            .expect("msg exists")
+            .source,
+        EpisodeSource::Message
+    );
+    assert_eq!(
+        driver
+            .get_episode(&group_a, ep_json_id)
+            .await
+            .expect("get json")
+            .expect("json exists")
+            .source,
+        EpisodeSource::Json
+    );
+    assert_eq!(
+        driver
+            .get_episode(&group_a, ep_text_id)
+            .await
+            .expect("get text")
+            .expect("text exists")
+            .source,
+        EpisodeSource::Text
+    );
+
+    // Capture transaction-time cutoff BEFORE late-arriving backfill
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let tx_cutoff = Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    // 2. Late-arriving backfill with older valid_at (2024-01-05)
+    let ep_backfill_id = Uuid::new_v4();
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: Some(ep_backfill_id),
+            tenant_id: Some("ep-t1".to_string()),
+            group_id: group_a.clone(),
+            name: "ep-backfill".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "backfill".to_string(),
+            content: "Carol | FOUNDED | Acme | Carol founded Acme".to_string(),
+            reference_time: dt(2024, 1, 5),
+        })
+        .await
+        .expect("ingest backfill");
+
+    // tx_as_of = tx_cutoff excludes the late backfill even though its valid_at <= 2024-01-10
+    let mut q_tx_before_backfill = SearchQuery::new(&group_a, "Carol founded");
+    q_tx_before_backfill.as_of = Some(dt(2024, 1, 10));
+    q_tx_before_backfill.tx_as_of = Some(tx_cutoff);
+    let pre_backfill = engine
+        .search(q_tx_before_backfill)
+        .await
+        .expect("tx_as_of before backfill");
+    assert!(
+        pre_backfill
+            .iter()
+            .all(|r| r.edge.fact != "Carol founded Acme"),
+        "late backfill must be invisible before tx_cutoff"
+    );
+
+    // Without tx_as_of, backfill is visible at as_of = 2024-01-10
+    let mut q_after_backfill = SearchQuery::new(&group_a, "Carol founded");
+    q_after_backfill.as_of = Some(dt(2024, 1, 10));
+    let post_backfill = engine
+        .search(q_after_backfill)
+        .await
+        .expect("as_of without tx_cutoff");
+    assert!(
+        post_backfill
+            .iter()
+            .any(|r| r.edge.fact == "Carol founded Acme")
+    );
+
+    // 3. Deterministic tie-breaking on equal valid_at (2024-04-01)
+    let mut tie_ids = [Uuid::new_v4(), Uuid::new_v4()];
+    tie_ids.sort();
+    for (idx, id) in tie_ids.iter().enumerate() {
+        driver
+            .save_episode(&EpisodicNode {
+                uuid: *id,
+                group_id: group_a.clone(),
+                name: format!("tie-ep-{idx}"),
+                source: EpisodeSource::Text,
+                source_description: "tie".to_string(),
+                content: "tie".to_string(),
+                valid_at: dt(2024, 4, 1),
+                invalid_at: None,
+                created_at: Utc::now(),
+                expired_at: None,
+                entity_edges: Vec::new(),
+            })
+            .await
+            .expect("save tie episode");
+    }
+
+    let timeline = driver
+        .list_episodes(&group_a, 20)
+        .await
+        .expect("list_episodes timeline");
+    assert_eq!(timeline.len(), 6);
+    assert_eq!(timeline[0].uuid, tie_ids[0]);
+    assert_eq!(timeline[1].uuid, tie_ids[1]);
+    assert_eq!(timeline[2].uuid, ep_text_id);
+    assert_eq!(timeline[3].uuid, ep_json_id);
+    assert_eq!(timeline[4].uuid, ep_msg_id);
+    assert_eq!(timeline[5].uuid, ep_backfill_id);
+
+    // 4. Contradiction superseding & half-open [valid_at, invalid_at) boundaries
+    let inv_res = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: Some("ep-t1".to_string()),
+            group_id: group_a.clone(),
+            name: "ep-contradiction".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | WORKS_AT | Globex | Alice works at Globex".to_string(),
+            reference_time: dt(2024, 6, 1),
+        })
+        .await
+        .expect("ingest contradiction");
+    assert_eq!(inv_res.edges_invalidated, 1);
+
+    // Idempotent repeated invalidate_edge on already-invalidated edge
+    driver
+        .invalidate_edge(&group_a, acme_edge_uuid, dt(2024, 6, 1), Utc::now())
+        .await
+        .expect("idempotent repeat invalidate_edge");
+
+    let preserved_acme = driver
+        .get_entity_edge(&group_a, acme_edge_uuid)
+        .await
+        .expect("get acme edge")
+        .expect("acme edge preserved");
+    assert_eq!(preserved_acme.invalid_at, Some(dt(2024, 6, 1)));
+    assert!(preserved_acme.expired_at.is_some());
+
+    // Exact valid_at inclusion: as_of = 2024-01-15 includes Acme
+    let mut q_exact_start = SearchQuery::new(&group_a, "Alice works");
+    q_exact_start.as_of = Some(dt(2024, 1, 15));
+    let exact_start = engine
+        .search(q_exact_start)
+        .await
+        .expect("as_of exact valid_at");
+    assert!(
+        exact_start
+            .iter()
+            .any(|r| r.edge.fact == "Alice works at Acme")
+    );
+
+    // Half-open invalid_at exclusion: as_of = 2024-06-01 excludes Acme, includes Globex
+    let mut q_exact_inv = SearchQuery::new(&group_a, "Alice works");
+    q_exact_inv.as_of = Some(dt(2024, 6, 1));
+    let exact_inv = engine
+        .search(q_exact_inv)
+        .await
+        .expect("as_of exact invalid_at");
+    assert!(
+        exact_inv
+            .iter()
+            .any(|r| r.edge.fact == "Alice works at Globex")
+    );
+    assert!(
+        exact_inv
+            .iter()
+            .all(|r| r.edge.fact != "Alice works at Acme")
+    );
+
+    // include_invalid: false vs true parity
+    let active_only = engine
+        .search(SearchQuery::new(&group_a, "Alice works"))
+        .await
+        .expect("active search");
+    assert!(
+        active_only
+            .iter()
+            .all(|r| r.edge.fact != "Alice works at Acme")
+    );
+
+    let mut q_incl = SearchQuery::new(&group_a, "Alice works");
+    q_incl.include_invalid = true;
+    let with_inv = engine.search(q_incl).await.expect("include_invalid search");
+    assert!(
+        with_inv
+            .iter()
+            .any(|r| r.edge.fact == "Alice works at Acme")
+    );
+
+    // 5. Unicode & nested-JSON attributes + limit = 0 + group_id isolation
+    let now = Utc::now();
+    let unicode_entity = EntityNode {
+        uuid: Uuid::new_v4(),
+        group_id: group_b.clone(),
+        name: "東京支社 / \"Étoile\"".to_string(),
+        labels: vec!["Org".to_string()],
+        summary: "Nested JSON & Unicode".to_string(),
+        attributes: serde_json::json!({
+            "nested": { "tags": ["α", "β"], "count": 42 },
+            "unicode": "日本語"
+        }),
+        name_embedding: None,
+        valid_at: dt(2024, 1, 1),
+        invalid_at: None,
+        created_at: now,
+        expired_at: None,
+    };
+    driver
+        .save_entity(&unicode_entity)
+        .await
+        .expect("save unicode entity");
+    let fetched_u = driver
+        .get_entity(&group_b, unicode_entity.uuid)
+        .await
+        .expect("get unicode entity")
+        .expect("unicode entity exists");
+    assert_eq!(fetched_u.attributes["nested"]["count"], 42);
+    assert_eq!(fetched_u.attributes["unicode"], "日本語");
+
+    // group_id isolation: group_b cannot see group_a's Alice
+    assert!(
+        driver
+            .find_entity_by_name(&group_b, "Alice")
+            .await
+            .expect("find Alice in group_b")
+            .is_none()
+    );
+
+    // limit = 0 edge cases
+    let mut q_zero = SearchQuery::new(&group_a, "Alice");
+    q_zero.limit = 0;
+    assert!(
+        engine
+            .search(q_zero)
+            .await
+            .expect("search limit=0")
+            .is_empty()
+    );
+    assert!(
+        driver
+            .list_episodes(&group_a, 0)
+            .await
+            .expect("list_episodes limit=0")
+            .is_empty()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

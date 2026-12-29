@@ -6,7 +6,8 @@ use std::time::Duration;
 use chrono::Utc;
 use temporalgraph_core::test_support::{
     run_capability_honesty_suite, run_concurrency_contract_suite, run_differential_parity_suite,
-    run_driver_contract_suite, run_edge_case_contract_suite, run_graphiti_feature_suite,
+    run_driver_contract_suite, run_edge_case_contract_suite, run_episodic_temporal_suite,
+    run_graphiti_feature_suite,
 };
 use temporalgraph_core::{CoreError, EntityEdge, EntityNode, GraphDriver};
 use temporalgraph_driver_neo4j::{Neo4jConfig, Neo4jDriver};
@@ -94,6 +95,14 @@ async fn neo4j_differential_parity_suite() {
     let driver = connect_neo4j_with_retry().await;
     driver.ensure_indexes().await.expect("ensure_indexes");
     run_differential_parity_suite(driver).await;
+}
+
+#[tokio::test]
+#[ignore = "requires running Neo4j instance (set NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD)"]
+async fn neo4j_episodic_temporal_suite() {
+    let driver = connect_neo4j_with_retry().await;
+    driver.ensure_indexes().await.expect("ensure_indexes");
+    run_episodic_temporal_suite(driver).await;
 }
 
 #[tokio::test]

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use temporalgraph_core::test_support::{
     run_capability_honesty_suite, run_concurrency_contract_suite, run_differential_parity_suite,
-    run_driver_contract_suite, run_edge_case_contract_suite, run_graphiti_feature_suite,
+    run_driver_contract_suite, run_edge_case_contract_suite, run_episodic_temporal_suite,
+    run_graphiti_feature_suite,
 };
 use temporalgraph_core::{EntityNode, GraphDriver};
 use temporalgraph_driver_falkordb::{FalkorDbConfig, FalkorDbDriver};
@@ -76,6 +77,14 @@ async fn falkordb_graphiti_feature_suite() {
 async fn falkordb_differential_parity_suite() {
     let driver = connect_falkordb("diff").await;
     run_differential_parity_suite(driver.clone()).await;
+    driver.delete_graph().await.expect("delete_graph");
+}
+
+#[tokio::test]
+#[ignore = "requires running FalkorDB instance (set FALKORDB_URL or REDIS_URL)"]
+async fn falkordb_episodic_temporal_suite() {
+    let driver = connect_falkordb("episodic").await;
+    run_episodic_temporal_suite(driver.clone()).await;
     driver.delete_graph().await.expect("delete_graph");
 }
 

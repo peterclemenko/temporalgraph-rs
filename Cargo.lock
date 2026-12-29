@@ -3311,6 +3311,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "temporalgraph-core",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
