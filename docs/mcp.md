@@ -30,6 +30,30 @@ Add the server to your MCP client configuration (Claude Code, OpenCode, Codex, e
 }
 ```
 
+## Streamable HTTP Transport (`/mcp/`)
+
+`temporalgraph-server` also supports the MCP Streamable HTTP transport (replacing deprecated SSE) when built with `--features mcp-http`:
+
+```bash
+cargo build --release -p temporalgraph-server --no-default-features --features grafeo,mcp-http
+
+# Start Streamable HTTP on 127.0.0.1:8080 mounted at /mcp (configurable via config/temporalgraph.ron or --mcp-http-path)
+target/release/temporalgraph-server --backend grafeo serve --bind 127.0.0.1:8080 --mcp-http-path /mcp
+```
+
+Client configuration snippet for Streamable HTTP:
+
+```json
+{
+  "mcpServers": {
+    "temporalgraph": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8080/mcp/"
+    }
+  }
+}
+```
+
 ## Exposed MCP Tools
 
 All tools require an explicit `group_id` parameter to enforce tenant/namespace isolation.

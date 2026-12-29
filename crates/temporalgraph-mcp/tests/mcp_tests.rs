@@ -260,4 +260,19 @@ async fn mcp_core10_tools_work() {
         .await
         .unwrap();
     assert_ne!(del_grp.is_error, Some(true));
+
+    // Blank group_id must return structured invalid_input error
+    let blank_err = mcp
+        .memory_delete_group(Parameters(MemoryDeleteGroupParams {
+            group_id: "   ".to_string(),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        blank_err.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("invalid_input")
+    );
 }

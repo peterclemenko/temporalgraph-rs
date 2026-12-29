@@ -313,6 +313,26 @@ fn row_to_entity(cols: &[RedisValue]) -> Result<EntityNode, CoreError> {
     })
 }
 
+fn strip_reserved_edge_keys(mut attrs: serde_json::Value) -> serde_json::Value {
+    const RESERVED: &[&str] = &[
+        "uuid",
+        "group_id",
+        "source_node_uuid",
+        "target_node_uuid",
+        "fact_embedding",
+        "valid_at",
+        "invalid_at",
+        "created_at",
+        "expired_at",
+    ];
+    if let Some(obj) = attrs.as_object_mut() {
+        for key in RESERVED {
+            obj.remove(*key);
+        }
+    }
+    attrs
+}
+
 fn row_to_entity_edge(cols: &[RedisValue]) -> Result<EntityEdge, CoreError> {
     let json_str = cols
         .first()
@@ -328,7 +348,7 @@ fn row_to_entity_edge(cols: &[RedisValue]) -> Result<EntityEdge, CoreError> {
         fact: v["fact"].as_str().unwrap_or_default().to_string(),
         fact_embedding: serde_json::from_value(v["fact_embedding"].clone()).ok(),
         episodes: serde_json::from_value(v["episodes"].clone()).unwrap_or_default(),
-        attributes: v["attributes"].clone(),
+        attributes: strip_reserved_edge_keys(v["attributes"].clone()),
         valid_at: parse_dt(v["valid_at"].as_str().unwrap_or_default())?,
         invalid_at: parse_opt_dt(v["invalid_at"].as_str().map(str::to_string))?,
         created_at: parse_dt(v["created_at"].as_str().unwrap_or_default())?,
@@ -900,6 +920,23 @@ mod tests {
         )
         .unwrap();
         assert!(q.starts_with(r#"CYPHER group_id="a\"b" MATCH"#));
+
+        let underscore = format_cypher_with_params(
+            &[("needle", serde_json::json!("_"))],
+            "WHERE toLower(r.fact) CONTAINS $needle",
+        )
+        .unwrap();
+        assert!(underscore.contains(r#"needle="_""#));
+    }
+
+    #[test]
+    fn strips_reserved_keys_from_edge_attributes() {
+        let cleaned = strip_reserved_edge_keys(serde_json::json!({
+            "group_id": "leak",
+            "source_node_uuid": "leak",
+            "custom": "kept"
+        }));
+        assert_eq!(cleaned, serde_json::json!({"custom": "kept"}));
     }
 
     #[test]

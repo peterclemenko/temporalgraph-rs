@@ -227,6 +227,17 @@ fn map_core_err_to_tool_or_protocol(err: CoreError) -> Result<CallToolResult, Mc
     }
 }
 
+fn validate_group_id(group_id: &str) -> Result<(), CallToolResult> {
+    if group_id.trim().is_empty() {
+        Err(tool_error_result(
+            "invalid_input",
+            "group_id must not be empty",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_uuid_arg(field: &str, raw: &str) -> Result<Uuid, CallToolResult> {
     Uuid::parse_str(raw.trim()).map_err(|e| {
         tool_error_result(
@@ -371,6 +382,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryEntityHistoryParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         if params.group_id.trim().is_empty() {
             return Ok(tool_error_result(
                 "invalid_input",
@@ -456,6 +470,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryInvalidateFactParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         let edge_uuid = match parse_uuid_arg("edge_uuid", &params.edge_uuid) {
             Ok(u) => u,
             Err(res) => return Ok(res),
@@ -496,6 +513,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryNeighborsParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         let center_uuid = match parse_uuid_arg("center_node_uuid", &params.center_node_uuid) {
             Ok(u) => u,
             Err(res) => return Ok(res),
@@ -569,6 +589,12 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryBuildCommunitiesParams>,
     ) -> Result<CallToolResult, McpError> {
+        if params.group_ids.is_empty() || params.group_ids.iter().any(|g| g.trim().is_empty()) {
+            return Ok(tool_error_result(
+                "invalid_input",
+                "group_ids must be non-empty and contain no blank group_id",
+            ));
+        }
         match self.engine.build_communities(&params.group_ids).await {
             Ok(res) => tool_json_result(&res),
             Err(err) => map_core_err_to_tool_or_protocol(err),
@@ -583,6 +609,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryUpdateEntityParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         let uuid = match parse_uuid_arg("entity_uuid", &params.entity_uuid) {
             Ok(u) => u,
             Err(res) => return Ok(res),
@@ -612,6 +641,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryUpdateEdgeParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         let uuid = match parse_uuid_arg("edge_uuid", &params.edge_uuid) {
             Ok(u) => u,
             Err(res) => return Ok(res),
@@ -640,6 +672,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryDeleteEpisodeParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         let uuid = match parse_uuid_arg("episode_uuid", &params.episode_uuid) {
             Ok(u) => u,
             Err(res) => return Ok(res),
@@ -660,6 +695,9 @@ impl<D: GraphDriver + 'static, L: LlmClient + 'static> TemporalGraphMcp<D, L> {
         &self,
         Parameters(params): Parameters<MemoryDeleteGroupParams>,
     ) -> Result<CallToolResult, McpError> {
+        if let Err(res) = validate_group_id(&params.group_id) {
+            return Ok(res);
+        }
         match self.engine.delete_group(&params.group_id).await {
             Ok(()) => tool_json_result(
                 &serde_json::json!({ "deleted": true, "group_id": params.group_id }),

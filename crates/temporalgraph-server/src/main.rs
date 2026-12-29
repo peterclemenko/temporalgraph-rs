@@ -74,6 +74,9 @@ enum Command {
         /// Override HTTP bind address (e.g. `127.0.0.1:8080`).
         #[arg(long)]
         bind: Option<String>,
+        /// Override MCP Streamable HTTP mount path (e.g. `/mcp`).
+        #[arg(long)]
+        mcp_http_path: Option<String>,
     },
     /// Run MCP server over stdio (tracing directed strictly to stderr).
     McpStdio,
@@ -93,7 +96,10 @@ async fn main() -> anyhow::Result<()> {
         cfg.backend.kind = b.into();
     }
 
-    let command = cli.command.unwrap_or(Command::Serve { bind: None });
+    let command = cli.command.unwrap_or(Command::Serve {
+        bind: None,
+        mcp_http_path: None,
+    });
     let stdio_mode = matches!(command, Command::McpStdio);
     let tracer_provider = telemetry::init_telemetry(&cfg.telemetry, stdio_mode)?;
 
@@ -206,7 +212,12 @@ async fn run_command<D: GraphDriver + 'static, L: LlmClient + 'static>(
     command: Command,
 ) -> anyhow::Result<()> {
     match command {
-        Command::Serve { bind } => {
+        Command::Serve {
+            bind,
+            mcp_http_path,
+        } => {
+            #[cfg(not(feature = "mcp-http"))]
+            let _ = mcp_http_path;
             #[cfg(not(any(feature = "rest", feature = "mcp-http")))]
             {
                 let _ = (bind, &engine, &cfg);
@@ -232,11 +243,13 @@ async fn run_command<D: GraphDriver + 'static, L: LlmClient + 'static>(
 
                 #[cfg(feature = "mcp-http")]
                 {
+                    let mcp_path =
+                        mcp_http_path.unwrap_or_else(|| cfg.server.mcp_http_path.clone());
                     let mcp_service = temporalgraph_mcp::streamable_http_service(
                         engine.clone(),
                         temporalgraph_mcp::StreamableHttpServerConfig::default(),
                     );
-                    app = app.nest_service(&cfg.server.mcp_http_path, mcp_service);
+                    app = app.nest_service(&mcp_path, mcp_service);
                 }
 
                 let listener = tokio::net::TcpListener::bind(&bind_addr)
