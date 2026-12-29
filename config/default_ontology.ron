@@ -1,0 +1,67 @@
+(
+    entity_types: [
+        (
+            name: "Preference",
+            parent_type: None,
+            description: "User or organizational preference, taste, or choice.",
+            required_attributes: [],
+        ),
+        (
+            name: "Requirement",
+            parent_type: None,
+            description: "Constraint, specification, or mandatory condition.",
+            required_attributes: [],
+        ),
+        (
+            name: "Procedure",
+            parent_type: None,
+            description: "Ordered workflow, runbook, or multi-step process.",
+            required_attributes: [],
+        ),
+        (
+            name: "Location",
+            parent_type: None,
+            description: "Physical or virtual place, region, or address.",
+            required_attributes: [],
+        ),
+        (
+            name: "Event",
+            parent_type: None,
+            description: "Timestamped occurrence, meeting, incident, or milestone.",
+            required_attributes: [],
+        ),
+        (
+            name: "Organization",
+            parent_type: None,
+            description: "Company, team, institution, or formal group.",
+            required_attributes: [],
+        ),
+        (
+            name: "Document",
+            parent_type: None,
+            description: "Written artifact, specification, ticket, or file.",
+            required_attributes: [],
+        ),
+        (
+            name: "Topic",
+            parent_type: None,
+            description: "Subject area, domain concept, or tag.",
+            required_attributes: [],
+        ),
+        (
+            name: "Object",
+            parent_type: None,
+            description: "Concrete physical or digital object/resource.",
+            required_attributes: [],
+        ),
+    ],
+    edge_types: [
+        (
+            name: "RELATES_TO",
+            parent_type: None,
+            description: "General semantic relationship between two entities.",
+            source_types: [],
+            target_types: [],
+        ),
+    ],
+)

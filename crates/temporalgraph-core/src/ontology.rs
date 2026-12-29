@@ -56,7 +56,19 @@ pub struct OntologySchema {
     pub edge_types: Vec<EdgeTypeSpec>,
 }
 
+const DEFAULT_ONTOLOGY_RON: &str = include_str!("../../../config/default_ontology.ron");
+
 impl OntologySchema {
+    /// Loads the built-in Graphiti Core 1.0 default ontology pack
+    /// (`Preference`, `Requirement`, `Procedure`, `Location`, `Event`,
+    /// `Organization`, `Document`, `Topic`, `Object`).
+    pub fn default_pack() -> Result<Self, CoreError> {
+        ron::from_str(DEFAULT_ONTOLOGY_RON).map_err(|e| {
+            CoreError::InvalidInput(format!(
+                "failed to parse built-in default ontology RON: {e}"
+            ))
+        })
+    }
     /// Expands `target_type` to include itself and all transitive child entity types.
     ///
     /// For example, if `Employee` has `parent_type: Some("Person")`, then

@@ -244,20 +244,24 @@ if let Some(hit) = node_hits.first() {
         .await?;
 }
 
-// 6. Explicit communities (separate build step using bounded label propagation)
+// 6. Explicit communities (separate build step using bounded label propagation & batch save)
 let comm_res = engine
     .build_communities(&[group_id.to_string()])
     .await?;
 let communities = engine.list_communities(group_id, 20).await?;
 
-// 7. Scoped deletes / purge
+// 7. Built-in default ontology pack & bounded batch episode ingestion
+let default_ontology = OntologySchema::default_pack()?; // Preference, Requirement, Procedure, Location, Event, Organization, Document, Topic, Object
+let batch_results = engine.ingest_episodes_batch(vec![ep1, ep2]).await?;
+
+// 8. Scoped deletes / purge
 let deleted_ep = engine.delete_episode(group_id, ep_uuid).await?;
 let deleted_edges = engine.delete_entity_edges_by_type(group_id, "MANAGES").await?;
 engine.delete_group(group_id).await?;
 ```
 
 > [!NOTE]
-> `TemporalEngine::build_communities` is never run implicitly during `ingest_episode`; it caps label-propagation sweeps at `EngineConfig::community_max_sweeps` and emits a `tracing::warn!` if non-convergent.
+> `TemporalEngine::build_communities` is never run implicitly during `ingest_episode`; it caps label-propagation sweeps at `EngineConfig::community_max_sweeps` and emits a `tracing::warn!` if non-convergent. Before invoking LLM extraction/embedding for entity creation, `TemporalEngine` also short-circuits on normalized exact-match entity names (lowercase + trimmed/collapsed whitespace) within the same `group_id`.
 
 ## `DriverCapabilities` Matrix
 

@@ -575,3 +575,76 @@ async fn ontology_provenance_updates_deletes_search_presets_and_communities() {
     engine.delete_group("g-core").await.unwrap();
     assert!(driver.list_entities("g-core", 10).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn default_ontology_pack_batch_ingest_and_normalized_dedup() {
+    use temporalgraph_core::OntologySchema;
+
+    let pack = OntologySchema::default_pack().expect("default_pack loads");
+    let names: Vec<&str> = pack.entity_types.iter().map(|e| e.name.as_str()).collect();
+    for expected in [
+        "Preference",
+        "Requirement",
+        "Procedure",
+        "Location",
+        "Event",
+        "Organization",
+        "Document",
+        "Topic",
+        "Object",
+    ] {
+        assert!(names.contains(&expected), "missing default type {expected}");
+    }
+
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(RelationScopedContradictionLlm {
+        driver: driver.clone(),
+    });
+    let engine = TemporalEngine::with_config(driver.clone(), llm, Default::default(), Some(pack));
+
+    let ep_id = Uuid::new_v4();
+    let batch = vec![
+        EpisodeInput {
+            uuid: Some(ep_id),
+            tenant_id: None,
+            group_id: "g-batch".to_string(),
+            name: "b1".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "chat".to_string(),
+            content: "Alice Smith | WORKS_AT | Acme | Alice Smith works at Acme".to_string(),
+            reference_time: dt(2024, 1, 1),
+        },
+        EpisodeInput {
+            uuid: Some(ep_id),
+            tenant_id: None,
+            group_id: "g-batch".to_string(),
+            name: "b1-replay".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "chat".to_string(),
+            content: "Alice Smith | WORKS_AT | Acme | Alice Smith works at Acme".to_string(),
+            reference_time: dt(2024, 1, 1),
+        },
+        EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "g-batch".to_string(),
+            name: "b2".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "doc".to_string(),
+            // Normalized exact-match dedup: "  alice   smith " resolves to "Alice Smith"
+            content: "  alice   smith  | LIVES_IN | Austin | Alice Smith lives in Austin"
+                .to_string(),
+            reference_time: dt(2024, 1, 2),
+        },
+    ];
+
+    let results = engine.ingest_episodes_batch(batch).await.unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(!results[0].deduplicated);
+    assert!(results[1].deduplicated);
+    assert!(!results[2].deduplicated);
+
+    // Only 3 entities ("Alice Smith", "Acme", "Austin") — no duplicate for "  alice   smith "
+    let entities = driver.list_entities("g-batch", 20).await.unwrap();
+    assert_eq!(entities.len(), 3);
+}

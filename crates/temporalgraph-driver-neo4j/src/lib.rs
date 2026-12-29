@@ -1168,6 +1168,45 @@ impl GraphDriver for Neo4jDriver {
         Ok(())
     }
 
+    async fn save_communities_batch(&self, communities: &[CommunityNode]) -> Result<(), CoreError> {
+        if communities.is_empty() {
+            return Ok(());
+        }
+        let mut txn = self
+            .graph
+            .start_txn()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j start_txn error: {e}")))?;
+        for community in communities {
+            let members: Vec<String> = community
+                .member_entity_uuids
+                .iter()
+                .map(Uuid::to_string)
+                .collect();
+            txn.run(
+                query(
+                    "MERGE (c:Community { group_id: $group_id, uuid: $uuid }) \
+                     SET c.name = $name, \
+                         c.summary = $summary, \
+                         c.member_entity_uuids = $members, \
+                         c.created_at = $created_at",
+                )
+                .param("group_id", community.group_id.as_str())
+                .param("uuid", community.uuid.to_string())
+                .param("name", community.name.as_str())
+                .param("summary", community.summary.as_str())
+                .param("members", members)
+                .param("created_at", community.created_at.to_rfc3339()),
+            )
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j save_communities_batch error: {e}")))?;
+        }
+        txn.commit()
+            .await
+            .map_err(|e| CoreError::Driver(format!("neo4j txn commit error: {e}")))?;
+        Ok(())
+    }
+
     async fn list_communities(
         &self,
         group_id: &str,

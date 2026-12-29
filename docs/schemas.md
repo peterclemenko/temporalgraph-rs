@@ -8,7 +8,7 @@ All four backends persist the same logical bi-temporal model defined in `tempora
 - **`EntityNode`**: `uuid`, `group_id`, `name`, `labels` (supporting ontology subtypes), `summary`, `attributes` (JSON, serialized as JSON string on backends without nested map schemas), `name_embedding`, `valid_at`, `invalid_at`, `created_at`, `expired_at`.
 - **`EpisodicEdge`**: links an `EpisodicNode` to a mentioned `EntityNode` (`uuid`, `group_id`, `source_node_uuid`, `target_node_uuid`, `created_at`) for provenance.
 - **`EntityEdge`**: temporal fact connecting two `EntityNode`s (`uuid`, `group_id`, `source_node_uuid`, `target_node_uuid`, `name`, `fact`, `fact_embedding`, `episodes`, `attributes`, `valid_at`, `invalid_at`, `created_at`, `expired_at`).
-- **`CommunityNode`**: `uuid`, `group_id`, `name`, `summary`, `member_entity_uuids`, `created_at` (built explicitly via `build_communities`).
+- **`CommunityNode`**: `uuid`, `group_id`, `name`, `summary`, `member_entity_uuids`, `created_at` (built explicitly via `build_communities` and persisted via `GraphDriver::save_communities_batch`).
 
 ### Contradiction & Invalidation Semantics
 

@@ -186,13 +186,16 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             entity_edges: Vec::new(),
         };
 
+        let existing_entities = self.driver.list_entities(&group_id, 1000).await?;
         let extraction = {
             let _permit = self
                 .extraction_sem
                 .acquire()
                 .await
                 .map_err(|e| CoreError::Driver(format!("extraction semaphore closed: {e}")))?;
-            self.llm.extract_episode(&episode, &[]).await?
+            self.llm
+                .extract_episode(&episode, &existing_entities)
+                .await?
         };
         if let Some(ref ontology) = self.ontology {
             ontology.validate_extraction(&extraction)?;
@@ -201,9 +204,15 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         let mut entity_map: HashMap<String, EntityNode> = HashMap::new();
         for extracted in &extraction.entities {
             let entity = self
-                .resolve_or_create_entity(&group_id, extracted, input.reference_time, now)
+                .resolve_or_create_entity(
+                    &group_id,
+                    extracted,
+                    &existing_entities,
+                    input.reference_time,
+                    now,
+                )
                 .await?;
-            entity_map.insert(entity.name.to_lowercase(), entity);
+            entity_map.insert(normalize_entity_name(&entity.name), entity);
         }
 
         for entity in entity_map.values() {
@@ -228,6 +237,7 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
                 .ensure_entity_for_edge(
                     &group_id,
                     &extracted_edge.source_name,
+                    &existing_entities,
                     &mut entity_map,
                     input.reference_time,
                     now,
@@ -238,6 +248,7 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
                 .ensure_entity_for_edge(
                     &group_id,
                     &extracted_edge.target_name,
+                    &existing_entities,
                     &mut entity_map,
                     input.reference_time,
                     now,
@@ -321,10 +332,24 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         Ok(result)
     }
 
+    /// Bounded batch episode ingestion preserving input order, per-episode UUID
+    /// idempotency, provenance links, and LLM/embedding semaphore pacing.
+    pub async fn ingest_episodes_batch(
+        &self,
+        inputs: Vec<EpisodeInput>,
+    ) -> Result<Vec<IngestResult>, CoreError> {
+        let mut results = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            results.push(self.ingest_episode(input).await?);
+        }
+        Ok(results)
+    }
+
     async fn resolve_or_create_entity(
         &self,
         group_id: &str,
         extracted: &ExtractedEntity,
+        existing_entities: &[EntityNode],
         valid_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<EntityNode, CoreError> {
@@ -334,6 +359,15 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             .await?
         {
             return Ok(existing);
+        }
+
+        // Exact-match deduplication fast path: normalized (lowercase + collapsed whitespace)
+        let norm = normalize_entity_name(&extracted.name);
+        if let Some(existing) = existing_entities
+            .iter()
+            .find(|e| normalize_entity_name(&e.name) == norm)
+        {
+            return Ok(existing.clone());
         }
 
         let name_embedding = {
@@ -361,16 +395,18 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
         Ok(entity)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_entity_for_edge(
         &self,
         group_id: &str,
         name: &str,
+        existing_entities: &[EntityNode],
         entity_map: &mut HashMap<String, EntityNode>,
         valid_at: DateTime<Utc>,
         now: DateTime<Utc>,
         episode_uuid: Uuid,
     ) -> Result<EntityNode, CoreError> {
-        let key = name.to_lowercase();
+        let key = normalize_entity_name(name);
         if let Some(existing) = entity_map.get(&key) {
             return Ok(existing.clone());
         }
@@ -382,7 +418,7 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             attributes: serde_json::Value::Object(serde_json::Map::new()),
         };
         let entity = self
-            .resolve_or_create_entity(group_id, &extracted, valid_at, now)
+            .resolve_or_create_entity(group_id, &extracted, existing_entities, valid_at, now)
             .await?;
 
         let ep_edge = EpisodicEdge {
@@ -1013,23 +1049,24 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
             }
 
             let now = Utc::now();
+            let mut batch = Vec::with_capacity(grouped.len());
             for (idx, (_lbl, mut members)) in grouped.into_iter().enumerate() {
                 members.sort();
                 let member_names: Vec<String> = members
                     .iter()
                     .filter_map(|id| entity_map.get(id).map(|e| e.name.clone()))
                     .collect();
-                let community = CommunityNode {
+                batch.push(CommunityNode {
                     uuid: Uuid::new_v4(),
                     group_id: group_id.clone(),
                     name: format!("Community-{}", idx + 1),
                     summary: format!("Members: {}", member_names.join(", ")),
                     member_entity_uuids: members,
                     created_at: now,
-                };
-                self.driver.save_community(&community).await?;
+                });
                 total_created += 1;
             }
+            self.driver.save_communities_batch(&batch).await?;
         }
 
         Ok(BuildCommunitiesResult {
@@ -1048,4 +1085,11 @@ impl<D: GraphDriver, L: LlmClient> TemporalEngine<D, L> {
     ) -> Result<Vec<CommunityNode>, CoreError> {
         self.driver.list_communities(group_id, limit).await
     }
+}
+
+fn normalize_entity_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }

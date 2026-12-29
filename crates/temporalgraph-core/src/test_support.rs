@@ -2130,6 +2130,39 @@ pub async fn run_core10_parity_suite<D: GraphDriver + 'static>(driver: Arc<D>) {
             .is_empty()
     );
 
+    // 6b. Batch episode ingest & normalized exact-match entity deduplication
+    let batch_ep_id = Uuid::new_v4();
+    let batch_res = engine
+        .ingest_episodes_batch(vec![
+            EpisodeInput {
+                uuid: Some(batch_ep_id),
+                tenant_id: Some("t1".to_string()),
+                group_id: group_a.clone(),
+                name: "batch-1".to_string(),
+                source: EpisodeSource::Text,
+                source_description: "batch".to_string(),
+                content: "  alice   updated  | MENTORS | Bob | Alice mentors Bob".to_string(),
+                reference_time: dt(2024, 1, 15),
+            },
+            EpisodeInput {
+                uuid: Some(batch_ep_id),
+                tenant_id: Some("t1".to_string()),
+                group_id: group_a.clone(),
+                name: "batch-1-replay".to_string(),
+                source: EpisodeSource::Text,
+                source_description: "batch".to_string(),
+                content: "  alice   updated  | MENTORS | Bob | Alice mentors Bob".to_string(),
+                reference_time: dt(2024, 1, 15),
+            },
+        ])
+        .await
+        .expect("ingest_episodes_batch");
+    assert_eq!(batch_res.len(), 2);
+    assert!(!batch_res[0].deduplicated);
+    assert!(batch_res[1].deduplicated);
+    // Still only 2 entities in group_a ("Alice Updated", "Bob")
+    assert_eq!(driver.list_entities(&group_a, 10).await.unwrap().len(), 2);
+
     // 7. Deletes in group_a never touch group_b, and repeat delete_episode is idempotent
     assert!(
         engine

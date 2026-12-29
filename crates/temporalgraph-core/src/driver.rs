@@ -182,6 +182,17 @@ pub trait GraphDriver: Send + Sync {
     /// Persists or updates a [`CommunityNode`].
     async fn save_community(&self, community: &CommunityNode) -> Result<(), CoreError>;
 
+    /// Persists or updates a batch of [`CommunityNode`]s.
+    ///
+    /// Drivers with `supports_batch_writes == true` may override this with a single
+    /// batched/transactional write; the default implementation falls back to sequential saves.
+    async fn save_communities_batch(&self, communities: &[CommunityNode]) -> Result<(), CoreError> {
+        for community in communities {
+            self.save_community(community).await?;
+        }
+        Ok(())
+    }
+
     /// Lists up to `limit` [`CommunityNode`]s in `group_id`.
     async fn list_communities(
         &self,
