@@ -1,0 +1,44 @@
+[package]
+name = "temporalgraph-server"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = ["rest", "mcp-stdio"]
+neo4j = ["dep:temporalgraph-driver-neo4j"]
+grafeo = ["dep:temporalgraph-driver-grafeo"]
+dgraph = ["dep:temporalgraph-driver-dgraph"]
+falkordb = ["dep:temporalgraph-driver-falkordb"]
+all-backends = ["neo4j", "grafeo", "dgraph", "falkordb"]
+events-nats = ["dep:temporalgraph-events", "temporalgraph-events/nats"]
+events-mqtt = ["dep:temporalgraph-events", "temporalgraph-events/mqtt"]
+events-kafka = ["dep:temporalgraph-events", "temporalgraph-events/kafka"]
+events-all = ["events-nats", "events-mqtt", "events-kafka"]
+rest = ["dep:temporalgraph-http"]
+mcp-stdio = ["dep:temporalgraph-mcp"]
+mcp-http = ["dep:temporalgraph-mcp", "temporalgraph-mcp/streamable-http"]
+
+[dependencies]
+temporalgraph-core.workspace = true
+temporalgraph-llm.workspace = true
+temporalgraph-driver-neo4j = { workspace = true, optional = true }
+temporalgraph-driver-grafeo = { workspace = true, optional = true }
+temporalgraph-driver-dgraph = { workspace = true, optional = true }
+temporalgraph-driver-falkordb = { workspace = true, optional = true }
+temporalgraph-events = { workspace = true, optional = true }
+temporalgraph-http = { workspace = true, optional = true }
+temporalgraph-mcp = { workspace = true, optional = true }
+
+anyhow.workspace = true
+axum.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+opentelemetry = "0.28"
+opentelemetry-otlp = { version = "0.28", features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio"] }
+ron.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = "0.29"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

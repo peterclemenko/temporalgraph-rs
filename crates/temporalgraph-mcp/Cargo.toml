@@ -1,0 +1,25 @@
+[package]
+name = "temporalgraph-mcp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+streamable-http = ["rmcp/transport-streamable-http-server"]
+
+[dependencies]
+temporalgraph-core.workspace = true
+
+chrono.workspace = true
+rmcp = { version = "3.17.1", features = ["server", "macros", "transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

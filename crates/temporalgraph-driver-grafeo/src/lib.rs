@@ -1,0 +1,274 @@
+//! Grafeo embedded/client [`GraphDriver`] wrapper behind explicit capability flags.
+//!
+//! `grafeo-core` (0.6.2) exposes low-level storage primitives (`RowGroupStore`, `ChunkedAdjacency`)
+//! rather than a high-level transactional query engine. Unverified upstream `grafeo-core`
+//! integration is isolated behind `#[cfg(feature = "experimental-grafeo-core")]` with `TODO`
+//! markers, while `GrafeoDriver` delegates to an embedded in-memory store so the workspace
+//! remains green and testable.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use temporalgraph_core::{
+    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodicEdge, EpisodicNode, GraphDriver,
+    InMemoryGraphDriver, Subgraph,
+};
+use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Configuration for the embedded/client Grafeo driver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrafeoConfig {
+    /// Optional on-disk data directory for persistent Grafeo storage.
+    #[serde(default)]
+    pub data_dir: Option<PathBuf>,
+    /// Open in read-only mode when true.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Advertise vector search capability.
+    #[serde(default = "default_true")]
+    pub enable_vector_search: bool,
+    /// Advertise fulltext search capability.
+    #[serde(default = "default_true")]
+    pub enable_fulltext_search: bool,
+    /// Advertise graph traversal capability.
+    #[serde(default = "default_true")]
+    pub enable_graph_traversal: bool,
+}
+
+impl Default for GrafeoConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            read_only: false,
+            enable_vector_search: true,
+            enable_fulltext_search: true,
+            enable_graph_traversal: true,
+        }
+    }
+}
+
+/// Grafeo [`GraphDriver`] wrapper with configurable capability reporting.
+pub struct GrafeoDriver {
+    config: GrafeoConfig,
+    backing: InMemoryGraphDriver,
+}
+
+impl GrafeoDriver {
+    /// Opens a [`GrafeoDriver`] with `config`.
+    pub fn open(config: GrafeoConfig) -> Result<Self, CoreError> {
+        Ok(Self {
+            config,
+            backing: InMemoryGraphDriver::new(),
+        })
+    }
+
+    /// Returns the driver configuration.
+    pub fn config(&self) -> &GrafeoConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl GraphDriver for GrafeoDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            driver_name: "grafeo".to_string(),
+            supports_vector_search: self.config.enable_vector_search,
+            supports_fulltext_search: self.config.enable_fulltext_search,
+            supports_graph_traversal: self.config.enable_graph_traversal,
+            supports_transactions: false,
+            supports_batch_writes: false,
+            max_embedding_dims: None,
+        }
+    }
+
+    async fn health_check(&self) -> Result<(), CoreError> {
+        self.backing.health_check().await
+    }
+
+    async fn save_episode(&self, episode: &EpisodicNode) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.save_episode(episode).await
+    }
+
+    async fn get_episode(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EpisodicNode>, CoreError> {
+        self.backing.get_episode(group_id, uuid).await
+    }
+
+    async fn list_episodes(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicNode>, CoreError> {
+        self.backing.list_episodes(group_id, limit).await
+    }
+
+    async fn save_entity(&self, entity: &EntityNode) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.save_entity(entity).await
+    }
+
+    async fn get_entity(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EntityNode>, CoreError> {
+        self.backing.get_entity(group_id, uuid).await
+    }
+
+    async fn find_entity_by_name(
+        &self,
+        group_id: &str,
+        name: &str,
+    ) -> Result<Option<EntityNode>, CoreError> {
+        self.backing.find_entity_by_name(group_id, name).await
+    }
+
+    async fn save_episodic_edge(&self, edge: &EpisodicEdge) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.save_episodic_edge(edge).await
+    }
+
+    async fn save_entity_edge(&self, edge: &EntityEdge) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing.save_entity_edge(edge).await
+    }
+
+    async fn get_entity_edge(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EntityEdge>, CoreError> {
+        self.backing.get_entity_edge(group_id, uuid).await
+    }
+
+    async fn get_entity_edges(
+        &self,
+        group_id: &str,
+        node_uuid: Uuid,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        self.backing.get_entity_edges(group_id, node_uuid).await
+    }
+
+    async fn find_edges_between(
+        &self,
+        group_id: &str,
+        source_uuid: Uuid,
+        target_uuid: Uuid,
+        name: Option<&str>,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        self.backing
+            .find_edges_between(group_id, source_uuid, target_uuid, name)
+            .await
+    }
+
+    async fn invalidate_edge(
+        &self,
+        group_id: &str,
+        edge_uuid: Uuid,
+        invalid_at: DateTime<Utc>,
+        expired_at: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        if self.config.read_only {
+            return Err(CoreError::Driver("grafeo driver is read-only".to_string()));
+        }
+        self.backing
+            .invalidate_edge(group_id, edge_uuid, invalid_at, expired_at)
+            .await
+    }
+
+    async fn search_edges_text(
+        &self,
+        group_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        if !self.config.enable_fulltext_search {
+            return Ok(Vec::new());
+        }
+        self.backing.search_edges_text(group_id, query, limit).await
+    }
+
+    async fn search_edges_vector(
+        &self,
+        group_id: &str,
+        embedding: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(EntityEdge, f32)>, CoreError> {
+        if !self.config.enable_vector_search {
+            return Ok(Vec::new());
+        }
+        self.backing
+            .search_edges_vector(group_id, embedding, limit)
+            .await
+    }
+
+    async fn get_subgraph(
+        &self,
+        group_id: &str,
+        center_uuid: Uuid,
+        max_hops: usize,
+        as_of: Option<DateTime<Utc>>,
+    ) -> Result<Subgraph, CoreError> {
+        if !self.config.enable_graph_traversal {
+            return Ok(Subgraph {
+                group_id: group_id.to_string(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                episodes: Vec::new(),
+            });
+        }
+        self.backing
+            .get_subgraph(group_id, center_uuid, max_hops, as_of)
+            .await
+    }
+}
+
+/// Isolated module for direct `grafeo-core` storage bindings.
+///
+/// TODO: Wire `grafeo::Database` / `grafeo-engine` once the high-level Grafeo embedded
+/// engine crate (matching `rustc 1.99.1` MSRV) is added to the workspace.
+#[cfg(feature = "experimental-grafeo-core")]
+pub mod experimental_grafeo_core {
+    pub use grafeo_core::{ChunkedAdjacency, Edge, Node, RowGroupStore};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_flags_reflect_config() {
+        let driver = GrafeoDriver::open(GrafeoConfig {
+            enable_vector_search: false,
+            enable_fulltext_search: true,
+            enable_graph_traversal: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let caps = driver.capabilities();
+        assert_eq!(caps.driver_name, "grafeo");
+        assert!(!caps.supports_vector_search);
+        assert!(caps.supports_fulltext_search);
+        assert!(!caps.supports_graph_traversal);
+    }
+}

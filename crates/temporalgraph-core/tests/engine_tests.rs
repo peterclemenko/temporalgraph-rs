@@ -1,0 +1,404 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use schemars::schema_for;
+use temporalgraph_core::{
+    ContradictionDecision, CoreError, EntityEdge, EntityNode, EpisodeInput, EpisodeSource,
+    EpisodicEdge, EpisodicNode, ExtractedEdge, ExtractedEntity, ExtractionResult, GraphDriver,
+    InMemoryGraphDriver, LlmClient, ScoredFact, SearchQuery, Subgraph, TemporalEngine,
+};
+use uuid::Uuid;
+
+fn dt(year: i32, month: u32, day: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(year, month, day, 0, 0, 0).unwrap()
+}
+
+/// Deterministic mock LLM that parses simple `"<Subject>|<RELATION>|<Object>|<fact>"` lines
+/// from `episode.content` and flags existing edges with the same `relation_name` as contradictions.
+struct DeterministicLlm;
+
+fn deterministic_embedding(text: &str) -> Vec<f32> {
+    let lower = text.to_lowercase();
+    let v0 = if lower.contains("acme") { 1.0 } else { 0.0 };
+    let v1 = if lower.contains("globex") { 1.0 } else { 0.0 };
+    let v2 = if lower.contains("alice") { 0.5 } else { 0.0 };
+    let v3 = if lower.contains("paris") || lower.contains("berlin") || lower.contains("tokyo") {
+        1.0
+    } else {
+        0.0
+    };
+    vec![v0, v1, v2, v3]
+}
+
+#[async_trait]
+impl LlmClient for DeterministicLlm {
+    async fn extract_episode(
+        &self,
+        episode: &EpisodicNode,
+        _existing_entities: &[EntityNode],
+    ) -> Result<ExtractionResult, CoreError> {
+        let mut entities = Vec::new();
+        let mut edges = Vec::new();
+
+        for line in episode.content.lines() {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            if parts.len() == 4 {
+                let src = parts[0].to_string();
+                let rel = parts[1].to_string();
+                let dst = parts[2].to_string();
+                let fact = parts[3].to_string();
+
+                entities.push(ExtractedEntity {
+                    name: src.clone(),
+                    labels: vec!["Entity".to_string()],
+                    summary: src.clone(),
+                    attributes: serde_json::json!({}),
+                });
+                entities.push(ExtractedEntity {
+                    name: dst.clone(),
+                    labels: vec!["Entity".to_string()],
+                    summary: dst.clone(),
+                    attributes: serde_json::json!({}),
+                });
+                edges.push(ExtractedEdge {
+                    source_name: src,
+                    target_name: dst,
+                    relation_name: rel,
+                    fact,
+                    valid_at: None,
+                    invalid_at: None,
+                    attributes: serde_json::json!({}),
+                });
+            }
+        }
+
+        Ok(ExtractionResult { entities, edges })
+    }
+
+    async fn detect_contradictions(
+        &self,
+        new_edge: &ExtractedEdge,
+        _new_valid_at: DateTime<Utc>,
+        existing_edges: &[EntityEdge],
+    ) -> Result<ContradictionDecision, CoreError> {
+        let contradicted = existing_edges
+            .iter()
+            .filter(|e| e.name == new_edge.relation_name && e.fact != new_edge.fact)
+            .map(|e| e.uuid)
+            .collect();
+        Ok(ContradictionDecision {
+            contradicted_edge_uuids: contradicted,
+            reason: Some("same relation between same entities with differing fact".to_string()),
+        })
+    }
+
+    async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, CoreError> {
+        Ok(Some(deterministic_embedding(text)))
+    }
+}
+
+/// Mock LLM that flags any existing edge with the same `relation_name` from the same source
+/// as a contradiction—even across different target entities (e.g., `WORKS_AT` Acme vs Globex).
+struct RelationScopedContradictionLlm {
+    driver: Arc<InMemoryGraphDriver>,
+}
+
+#[async_trait]
+impl LlmClient for RelationScopedContradictionLlm {
+    async fn extract_episode(
+        &self,
+        episode: &EpisodicNode,
+        existing_entities: &[EntityNode],
+    ) -> Result<ExtractionResult, CoreError> {
+        DeterministicLlm
+            .extract_episode(episode, existing_entities)
+            .await
+    }
+
+    async fn detect_contradictions(
+        &self,
+        new_edge: &ExtractedEdge,
+        _new_valid_at: DateTime<Utc>,
+        _existing_edges: &[EntityEdge],
+    ) -> Result<ContradictionDecision, CoreError> {
+        // Look up all edges incident to source entity in the driver's group.
+        // In this test, we check all groups via known group ids or just find by name.
+        let mut contradicted = Vec::new();
+        for group_id in ["g1", "g2", "ooo", "ooo3"] {
+            if let Some(src) = self
+                .driver
+                .find_entity_by_name(group_id, &new_edge.source_name)
+                .await?
+            {
+                for edge in self.driver.get_entity_edges(group_id, src.uuid).await? {
+                    if edge.source_node_uuid == src.uuid
+                        && edge.name == new_edge.relation_name
+                        && edge.fact != new_edge.fact
+                    {
+                        contradicted.push(edge.uuid);
+                    }
+                }
+            }
+        }
+        Ok(ContradictionDecision {
+            contradicted_edge_uuids: contradicted,
+            reason: Some("single-valued relation".to_string()),
+        })
+    }
+
+    async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, CoreError> {
+        Ok(Some(deterministic_embedding(text)))
+    }
+}
+
+#[tokio::test]
+async fn idempotency_tracks_episode_uuid() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(DeterministicLlm);
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    let ep_id = Uuid::new_v4();
+    let input = EpisodeInput {
+        uuid: Some(ep_id),
+        tenant_id: Some("tenant-a".to_string()),
+        group_id: "g1".to_string(),
+        name: "ep1".to_string(),
+        source: EpisodeSource::Text,
+        source_description: "test".to_string(),
+        content: "Alice | WORKS_AT | Acme | Alice works at Acme".to_string(),
+        reference_time: dt(2024, 1, 15),
+    };
+
+    let first = engine.ingest_episode(input.clone()).await.unwrap();
+    assert!(!first.deduplicated);
+    assert_eq!(first.edges_created, 1);
+
+    let second = engine.ingest_episode(input).await.unwrap();
+    assert!(second.deduplicated);
+    assert_eq!(driver.total_entity_edges("g1"), 1);
+}
+
+#[tokio::test]
+async fn contradiction_invalidates_without_hard_delete_and_supports_point_in_time_replay() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(RelationScopedContradictionLlm {
+        driver: driver.clone(),
+    });
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    let res1 = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "g1".to_string(),
+            name: "jan".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | WORKS_AT | Acme | Alice works at Acme".to_string(),
+            reference_time: dt(2024, 1, 1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1.edges_created, 1);
+    assert_eq!(res1.edges_invalidated, 0);
+
+    let res2 = engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "g1".to_string(),
+            name: "jun".to_string(),
+            source: EpisodeSource::Message,
+            source_description: "hr".to_string(),
+            content: "Alice | WORKS_AT | Globex | Alice works at Globex".to_string(),
+            reference_time: dt(2024, 6, 1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.edges_created, 1);
+    assert_eq!(res2.edges_invalidated, 1);
+
+    // No hard deletes: both edges remain in storage.
+    assert_eq!(driver.total_entity_edges("g1"), 2);
+
+    // Current state (as_of = None) returns only Globex.
+    let current = engine
+        .search(SearchQuery::new("g1", "Alice works"))
+        .await
+        .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].edge.fact, "Alice works at Globex");
+    assert!(current[0].rank_text.is_some());
+    assert!(current[0].rank_vector.is_some());
+
+    // Point-in-time replay at 2024-03-01 returns Acme.
+    let mut q_march = SearchQuery::new("g1", "Alice works");
+    q_march.as_of = Some(dt(2024, 3, 1));
+    let march = engine.search(q_march).await.unwrap();
+    assert_eq!(march.len(), 1);
+    assert_eq!(march[0].edge.fact, "Alice works at Acme");
+
+    // Point-in-time replay at 2024-07-01 returns Globex.
+    let mut q_july = SearchQuery::new("g1", "Alice works");
+    q_july.as_of = Some(dt(2024, 7, 1));
+    let july = engine.search(q_july).await.unwrap();
+    assert_eq!(july.len(), 1);
+    assert_eq!(july[0].edge.fact, "Alice works at Globex");
+
+    // Point-in-time replay before 2024-01-01 returns nothing.
+    let mut q_before = SearchQuery::new("g1", "Alice works");
+    q_before.as_of = Some(dt(2023, 12, 1));
+    let before = engine.search(q_before).await.unwrap();
+    assert!(before.is_empty());
+}
+
+#[tokio::test]
+async fn out_of_order_episodes_reconstruct_accurate_timeline() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(RelationScopedContradictionLlm {
+        driver: driver.clone(),
+    });
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    // Ingest t3 (2024-09-01) first, then t1 (2024-01-01), then t2 (2024-05-01).
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "ooo3".to_string(),
+            name: "sep".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "log".to_string(),
+            content: "Alice | LIVES_IN | Tokyo | Alice lives in Tokyo".to_string(),
+            reference_time: dt(2024, 9, 1),
+        })
+        .await
+        .unwrap();
+
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "ooo3".to_string(),
+            name: "jan".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "log".to_string(),
+            content: "Alice | LIVES_IN | Paris | Alice lives in Paris".to_string(),
+            reference_time: dt(2024, 1, 1),
+        })
+        .await
+        .unwrap();
+
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "ooo3".to_string(),
+            name: "may".to_string(),
+            source: EpisodeSource::Text,
+            source_description: "log".to_string(),
+            content: "Alice | LIVES_IN | Berlin | Alice lives in Berlin".to_string(),
+            reference_time: dt(2024, 5, 1),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(driver.total_entity_edges("ooo3"), 3);
+
+    // Current state -> Tokyo
+    let current = engine
+        .search(SearchQuery::new("ooo3", "Alice lives"))
+        .await
+        .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].edge.fact, "Alice lives in Tokyo");
+
+    // 2024-03-01 -> Paris
+    let mut q_mar = SearchQuery::new("ooo3", "Alice lives");
+    q_mar.as_of = Some(dt(2024, 3, 1));
+    let mar = engine.search(q_mar).await.unwrap();
+    assert_eq!(mar.len(), 1);
+    assert_eq!(mar[0].edge.fact, "Alice lives in Paris");
+
+    // 2024-06-01 -> Berlin
+    let mut q_jun = SearchQuery::new("ooo3", "Alice lives");
+    q_jun.as_of = Some(dt(2024, 6, 1));
+    let jun = engine.search(q_jun).await.unwrap();
+    assert_eq!(jun.len(), 1);
+    assert_eq!(jun[0].edge.fact, "Alice lives in Berlin");
+
+    // 2024-10-01 -> Tokyo
+    let mut q_oct = SearchQuery::new("ooo3", "Alice lives");
+    q_oct.as_of = Some(dt(2024, 10, 1));
+    let oct = engine.search(q_oct).await.unwrap();
+    assert_eq!(oct.len(), 1);
+    assert_eq!(oct[0].edge.fact, "Alice lives in Tokyo");
+}
+
+#[tokio::test]
+async fn explicit_invalidation_and_group_isolation() {
+    let driver = Arc::new(InMemoryGraphDriver::new());
+    let llm = Arc::new(DeterministicLlm);
+    let engine = TemporalEngine::new(driver.clone(), llm);
+
+    engine
+        .ingest_episode(EpisodeInput {
+            uuid: None,
+            tenant_id: None,
+            group_id: "g1".to_string(),
+            name: "ep-g1".to_string(),
+            source: EpisodeSource::Json,
+            source_description: "api".to_string(),
+            content: "Alice | WORKS_AT | Acme | Alice works at Acme".to_string(),
+            reference_time: dt(2024, 1, 1),
+        })
+        .await
+        .unwrap();
+
+    // Group g2 should not see g1's facts.
+    let g2_results = engine
+        .search(SearchQuery::new("g2", "Alice Acme"))
+        .await
+        .unwrap();
+    assert!(g2_results.is_empty());
+
+    let g1_results = engine
+        .search(SearchQuery::new("g1", "Alice Acme"))
+        .await
+        .unwrap();
+    assert_eq!(g1_results.len(), 1);
+    let edge_uuid = g1_results[0].edge.uuid;
+
+    // Explicitly invalidate the edge at 2024-04-01 without hard-deleting it.
+    engine
+        .invalidate_edge(None, "g1", edge_uuid, dt(2024, 4, 1))
+        .await
+        .unwrap();
+
+    assert_eq!(driver.total_entity_edges("g1"), 1);
+
+    // Current query returns empty.
+    let after_inv = engine
+        .search(SearchQuery::new("g1", "Alice Acme"))
+        .await
+        .unwrap();
+    assert!(after_inv.is_empty());
+
+    // Point-in-time query before 2024-04-01 still sees it.
+    let mut q_before = SearchQuery::new("g1", "Alice Acme");
+    q_before.as_of = Some(dt(2024, 2, 1));
+    let before_inv = engine.search(q_before).await.unwrap();
+    assert_eq!(before_inv.len(), 1);
+}
+
+#[test]
+fn schemars_generates_schemas_for_all_core_types() {
+    let _ = schema_for!(EpisodicNode);
+    let _ = schema_for!(EntityNode);
+    let _ = schema_for!(EpisodicEdge);
+    let _ = schema_for!(EntityEdge);
+    let _ = schema_for!(SearchQuery);
+    let _ = schema_for!(ScoredFact);
+    let _ = schema_for!(Subgraph);
+}

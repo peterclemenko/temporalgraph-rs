@@ -1,0 +1,646 @@
+//! FalkorDB OpenCypher-over-Redis/RESP [`GraphDriver`] implementation.
+//!
+//! Executes parameterized OpenCypher queries via `GRAPH.QUERY`, enforces `group_id` isolation
+//! on all reads and writes, and creates property and fulltext indexes.
+
+use std::collections::{BTreeSet, HashMap};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use redis::Value as RedisValue;
+use redis::aio::ConnectionManager;
+use serde::{Deserialize, Serialize};
+use temporalgraph_core::{
+    CoreError, DriverCapabilities, EntityEdge, EntityNode, EpisodeSource, EpisodicEdge,
+    EpisodicNode, GraphDriver, Subgraph,
+};
+use uuid::Uuid;
+
+fn default_graph_name() -> String {
+    "temporalgraph".to_string()
+}
+
+/// Configuration for connecting to FalkorDB over Redis/RESP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FalkorDbConfig {
+    /// Redis/FalkorDB connection URL (e.g., `"redis://127.0.0.1:6379"`).
+    pub url: String,
+    /// Graph key name inside FalkorDB.
+    #[serde(default = "default_graph_name")]
+    pub graph_name: String,
+}
+
+impl Default for FalkorDbConfig {
+    fn default() -> Self {
+        Self {
+            url: "redis://127.0.0.1:6379".to_string(),
+            graph_name: default_graph_name(),
+        }
+    }
+}
+
+/// FalkorDB [`GraphDriver`] backed by `redis::aio::ConnectionManager`.
+pub struct FalkorDbDriver {
+    conn: ConnectionManager,
+    config: FalkorDbConfig,
+}
+
+impl FalkorDbDriver {
+    /// Connects to FalkorDB using `config`.
+    pub async fn connect(config: FalkorDbConfig) -> Result<Self, CoreError> {
+        let client = redis::Client::open(config.url.as_str())
+            .map_err(|e| CoreError::Driver(format!("falkordb client error: {e}")))?;
+        let conn = ConnectionManager::new(client)
+            .await
+            .map_err(|e| CoreError::Driver(format!("falkordb connect error: {e}")))?;
+        Ok(Self { conn, config })
+    }
+
+    /// Creates property and fulltext indexes on the configured FalkorDB graph.
+    pub async fn ensure_indexes(&self) -> Result<(), CoreError> {
+        let stmts = [
+            "CREATE INDEX FOR (e:Episodic) ON (e.group_id, e.uuid)",
+            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.uuid)",
+            "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.name)",
+            "CALL db.idx.fulltext.createNodeIndex('Entity', 'name', 'summary')",
+        ];
+        for stmt in stmts {
+            if let Err(err) = self.graph_query(stmt).await {
+                let msg = err.to_string();
+                if !msg.contains("already indexed") && !msg.contains("already exists") {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn graph_query(&self, cypher: &str) -> Result<Vec<RedisValue>, CoreError> {
+        let mut conn = self.conn.clone();
+        let val: RedisValue = redis::cmd("GRAPH.QUERY")
+            .arg(&self.config.graph_name)
+            .arg(cypher)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| CoreError::Driver(format!("falkordb GRAPH.QUERY error: {e}")))?;
+
+        match val {
+            RedisValue::Array(items) => Ok(items),
+            other => Err(CoreError::Driver(format!(
+                "unexpected FalkorDB response type: {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Formats a `serde_json::Value` map of parameters into FalkorDB's `CYPHER k=v ...` prefix.
+pub fn format_cypher_with_params(
+    params: &[(&str, serde_json::Value)],
+    cypher: &str,
+) -> Result<String, CoreError> {
+    if params.is_empty() {
+        return Ok(cypher.to_string());
+    }
+    let mut prefix = String::from("CYPHER ");
+    for (i, (k, v)) in params.iter().enumerate() {
+        if i > 0 {
+            prefix.push(' ');
+        }
+        prefix.push_str(k);
+        prefix.push('=');
+        prefix.push_str(&serde_json::to_string(v)?);
+    }
+    prefix.push(' ');
+    prefix.push_str(cypher);
+    Ok(prefix)
+}
+
+fn redis_val_to_string(val: &RedisValue) -> Option<String> {
+    match val {
+        RedisValue::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        RedisValue::SimpleString(s) => Some(s.clone()),
+        RedisValue::Int(i) => Some(i.to_string()),
+        RedisValue::Double(d) => Some(d.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_rows(resp: &[RedisValue]) -> Vec<Vec<RedisValue>> {
+    // FalkorDB GRAPH.QUERY returns [header, rows, stats] (or [rows, stats] for writes).
+    if resp.len() >= 3 {
+        if let RedisValue::Array(rows) = &resp[1] {
+            return rows
+                .iter()
+                .filter_map(|r| match r {
+                    RedisValue::Array(cols) => Some(cols.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn parse_uuid(s: &str) -> Result<Uuid, CoreError> {
+    Uuid::parse_str(s).map_err(|e| CoreError::Driver(format!("invalid uuid '{s}': {e}")))
+}
+
+fn parse_dt(s: &str) -> Result<DateTime<Utc>, CoreError> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| CoreError::Driver(format!("invalid rfc3339 timestamp '{s}': {e}")))
+}
+
+fn parse_opt_dt(s: Option<String>) -> Result<Option<DateTime<Utc>>, CoreError> {
+    match s {
+        Some(v) if !v.is_empty() => Ok(Some(parse_dt(&v)?)),
+        _ => Ok(None),
+    }
+}
+
+fn source_to_str(src: EpisodeSource) -> &'static str {
+    match src {
+        EpisodeSource::Text => "text",
+        EpisodeSource::Message => "message",
+        EpisodeSource::Json => "json",
+    }
+}
+
+fn str_to_source(s: &str) -> EpisodeSource {
+    match s {
+        "message" => EpisodeSource::Message,
+        "json" => EpisodeSource::Json,
+        _ => EpisodeSource::Text,
+    }
+}
+
+fn row_to_episode(cols: &[RedisValue]) -> Result<EpisodicNode, CoreError> {
+    let json_str = cols
+        .first()
+        .and_then(redis_val_to_string)
+        .ok_or_else(|| CoreError::Driver("missing episode payload".to_string()))?;
+    let v: serde_json::Value = serde_json::from_str(&json_str)?;
+    Ok(EpisodicNode {
+        uuid: parse_uuid(v["uuid"].as_str().unwrap_or_default())?,
+        group_id: v["group_id"].as_str().unwrap_or_default().to_string(),
+        name: v["name"].as_str().unwrap_or_default().to_string(),
+        source: str_to_source(v["source"].as_str().unwrap_or("text")),
+        source_description: v["source_description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        content: v["content"].as_str().unwrap_or_default().to_string(),
+        valid_at: parse_dt(v["valid_at"].as_str().unwrap_or_default())?,
+        invalid_at: parse_opt_dt(v["invalid_at"].as_str().map(str::to_string))?,
+        created_at: parse_dt(v["created_at"].as_str().unwrap_or_default())?,
+        expired_at: parse_opt_dt(v["expired_at"].as_str().map(str::to_string))?,
+        entity_edges: serde_json::from_value(v["entity_edges"].clone()).unwrap_or_default(),
+    })
+}
+
+fn row_to_entity(cols: &[RedisValue]) -> Result<EntityNode, CoreError> {
+    let json_str = cols
+        .first()
+        .and_then(redis_val_to_string)
+        .ok_or_else(|| CoreError::Driver("missing entity payload".to_string()))?;
+    let v: serde_json::Value = serde_json::from_str(&json_str)?;
+    Ok(EntityNode {
+        uuid: parse_uuid(v["uuid"].as_str().unwrap_or_default())?,
+        group_id: v["group_id"].as_str().unwrap_or_default().to_string(),
+        name: v["name"].as_str().unwrap_or_default().to_string(),
+        labels: serde_json::from_value(v["labels"].clone()).unwrap_or_default(),
+        summary: v["summary"].as_str().unwrap_or_default().to_string(),
+        attributes: v["attributes"].clone(),
+        name_embedding: serde_json::from_value(v["name_embedding"].clone()).ok(),
+        valid_at: parse_dt(v["valid_at"].as_str().unwrap_or_default())?,
+        invalid_at: parse_opt_dt(v["invalid_at"].as_str().map(str::to_string))?,
+        created_at: parse_dt(v["created_at"].as_str().unwrap_or_default())?,
+        expired_at: parse_opt_dt(v["expired_at"].as_str().map(str::to_string))?,
+    })
+}
+
+fn row_to_entity_edge(cols: &[RedisValue]) -> Result<EntityEdge, CoreError> {
+    let json_str = cols
+        .first()
+        .and_then(redis_val_to_string)
+        .ok_or_else(|| CoreError::Driver("missing edge payload".to_string()))?;
+    let v: serde_json::Value = serde_json::from_str(&json_str)?;
+    Ok(EntityEdge {
+        uuid: parse_uuid(v["uuid"].as_str().unwrap_or_default())?,
+        group_id: v["group_id"].as_str().unwrap_or_default().to_string(),
+        source_node_uuid: parse_uuid(v["source_node_uuid"].as_str().unwrap_or_default())?,
+        target_node_uuid: parse_uuid(v["target_node_uuid"].as_str().unwrap_or_default())?,
+        name: v["name"].as_str().unwrap_or_default().to_string(),
+        fact: v["fact"].as_str().unwrap_or_default().to_string(),
+        fact_embedding: serde_json::from_value(v["fact_embedding"].clone()).ok(),
+        episodes: serde_json::from_value(v["episodes"].clone()).unwrap_or_default(),
+        attributes: v["attributes"].clone(),
+        valid_at: parse_dt(v["valid_at"].as_str().unwrap_or_default())?,
+        invalid_at: parse_opt_dt(v["invalid_at"].as_str().map(str::to_string))?,
+        created_at: parse_dt(v["created_at"].as_str().unwrap_or_default())?,
+        expired_at: parse_opt_dt(v["expired_at"].as_str().map(str::to_string))?,
+    })
+}
+
+#[async_trait]
+impl GraphDriver for FalkorDbDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            driver_name: "falkordb".to_string(),
+            supports_vector_search: false,
+            supports_fulltext_search: true,
+            supports_graph_traversal: true,
+            supports_transactions: false,
+            supports_batch_writes: false,
+            max_embedding_dims: None,
+        }
+    }
+
+    async fn health_check(&self) -> Result<(), CoreError> {
+        let mut conn = self.conn.clone();
+        let pong: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| CoreError::Driver(format!("falkordb PING error: {e}")))?;
+        if pong.eq_ignore_ascii_case("PONG") {
+            Ok(())
+        } else {
+            Err(CoreError::Driver(format!(
+                "unexpected FalkorDB PING response: {pong}"
+            )))
+        }
+    }
+
+    async fn save_episode(&self, episode: &EpisodicNode) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(&serde_json::json!({
+            "uuid": episode.uuid,
+            "group_id": episode.group_id,
+            "name": episode.name,
+            "source": source_to_str(episode.source),
+            "source_description": episode.source_description,
+            "content": episode.content,
+            "valid_at": episode.valid_at.to_rfc3339(),
+            "invalid_at": episode.invalid_at.map(|d| d.to_rfc3339()),
+            "created_at": episode.created_at.to_rfc3339(),
+            "expired_at": episode.expired_at.map(|d| d.to_rfc3339()),
+            "entity_edges": episode.entity_edges,
+        }))?;
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(episode.group_id)),
+                ("uuid", serde_json::json!(episode.uuid.to_string())),
+                ("valid_at", serde_json::json!(episode.valid_at.to_rfc3339())),
+                ("payload", serde_json::json!(payload)),
+            ],
+            "MERGE (e:Episodic { group_id: $group_id, uuid: $uuid }) \
+             SET e.valid_at = $valid_at, e.payload = $payload",
+        )?;
+        self.graph_query(&q).await?;
+        Ok(())
+    }
+
+    async fn get_episode(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EpisodicNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("uuid", serde_json::json!(uuid.to_string())),
+            ],
+            "MATCH (e:Episodic { group_id: $group_id, uuid: $uuid }) RETURN e.payload",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        let rows = extract_rows(&resp);
+        match rows.first() {
+            Some(cols) => Ok(Some(row_to_episode(cols)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_episodes(
+        &self,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("limit", serde_json::json!(limit)),
+            ],
+            "MATCH (e:Episodic { group_id: $group_id }) \
+             RETURN e.payload ORDER BY e.valid_at DESC LIMIT $limit",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| row_to_episode(cols))
+            .collect()
+    }
+
+    async fn save_entity(&self, entity: &EntityNode) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(entity)?;
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(entity.group_id)),
+                ("uuid", serde_json::json!(entity.uuid.to_string())),
+                ("name", serde_json::json!(entity.name)),
+                ("name_lower", serde_json::json!(entity.name.to_lowercase())),
+                ("summary", serde_json::json!(entity.summary)),
+                ("payload", serde_json::json!(payload)),
+            ],
+            "MERGE (n:Entity { group_id: $group_id, uuid: $uuid }) \
+             SET n.name = $name, n.name_lower = $name_lower, n.summary = $summary, n.payload = $payload",
+        )?;
+        self.graph_query(&q).await?;
+        Ok(())
+    }
+
+    async fn get_entity(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EntityNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("uuid", serde_json::json!(uuid.to_string())),
+            ],
+            "MATCH (n:Entity { group_id: $group_id, uuid: $uuid }) RETURN n.payload",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        match extract_rows(&resp).first() {
+            Some(cols) => Ok(Some(row_to_entity(cols)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn find_entity_by_name(
+        &self,
+        group_id: &str,
+        name: &str,
+    ) -> Result<Option<EntityNode>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("name_lower", serde_json::json!(name.to_lowercase())),
+            ],
+            "MATCH (n:Entity { group_id: $group_id, name_lower: $name_lower }) \
+             RETURN n.payload LIMIT 1",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        match extract_rows(&resp).first() {
+            Some(cols) => Ok(Some(row_to_entity(cols)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_episodic_edge(&self, edge: &EpisodicEdge) -> Result<(), CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(edge.group_id)),
+                ("uuid", serde_json::json!(edge.uuid.to_string())),
+                (
+                    "source_uuid",
+                    serde_json::json!(edge.source_node_uuid.to_string()),
+                ),
+                (
+                    "target_uuid",
+                    serde_json::json!(edge.target_node_uuid.to_string()),
+                ),
+                ("valid_at", serde_json::json!(edge.valid_at.to_rfc3339())),
+            ],
+            "MATCH (ep:Episodic { group_id: $group_id, uuid: $source_uuid }), \
+                   (ent:Entity { group_id: $group_id, uuid: $target_uuid }) \
+             MERGE (ep)-[r:MENTIONS { group_id: $group_id, uuid: $uuid }]->(ent) \
+             SET r.valid_at = $valid_at",
+        )?;
+        self.graph_query(&q).await?;
+        Ok(())
+    }
+
+    async fn save_entity_edge(&self, edge: &EntityEdge) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(edge)?;
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(edge.group_id)),
+                ("uuid", serde_json::json!(edge.uuid.to_string())),
+                (
+                    "source_uuid",
+                    serde_json::json!(edge.source_node_uuid.to_string()),
+                ),
+                (
+                    "target_uuid",
+                    serde_json::json!(edge.target_node_uuid.to_string()),
+                ),
+                ("name", serde_json::json!(edge.name)),
+                ("fact", serde_json::json!(edge.fact)),
+                ("valid_at", serde_json::json!(edge.valid_at.to_rfc3339())),
+                ("payload", serde_json::json!(payload)),
+            ],
+            "MATCH (s:Entity { group_id: $group_id, uuid: $source_uuid }), \
+                   (t:Entity { group_id: $group_id, uuid: $target_uuid }) \
+             MERGE (s)-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->(t) \
+             SET r.name = $name, r.fact = $fact, r.valid_at = $valid_at, r.payload = $payload",
+        )?;
+        self.graph_query(&q).await?;
+        Ok(())
+    }
+
+    async fn get_entity_edge(
+        &self,
+        group_id: &str,
+        uuid: Uuid,
+    ) -> Result<Option<EntityEdge>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("uuid", serde_json::json!(uuid.to_string())),
+            ],
+            "MATCH ()-[r:RELATES_TO { group_id: $group_id, uuid: $uuid }]->() RETURN r.payload",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        match extract_rows(&resp).first() {
+            Some(cols) => Ok(Some(row_to_entity_edge(cols)?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn get_entity_edges(
+        &self,
+        group_id: &str,
+        node_uuid: Uuid,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("node_uuid", serde_json::json!(node_uuid.to_string())),
+            ],
+            "MATCH (s:Entity { group_id: $group_id })-[r:RELATES_TO { group_id: $group_id }]->(t:Entity { group_id: $group_id }) \
+             WHERE s.uuid = $node_uuid OR t.uuid = $node_uuid \
+             RETURN r.payload ORDER BY r.valid_at DESC",
+        )?;
+        let resp = self.graph_query(&q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| row_to_entity_edge(cols))
+            .collect()
+    }
+
+    async fn find_edges_between(
+        &self,
+        group_id: &str,
+        source_uuid: Uuid,
+        target_uuid: Uuid,
+        name: Option<&str>,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        let mut params = vec![
+            ("group_id", serde_json::json!(group_id)),
+            ("source_uuid", serde_json::json!(source_uuid.to_string())),
+            ("target_uuid", serde_json::json!(target_uuid.to_string())),
+        ];
+        let cypher = if let Some(n) = name {
+            params.push(("name", serde_json::json!(n)));
+            "MATCH (s:Entity { group_id: $group_id, uuid: $source_uuid })-[r:RELATES_TO { group_id: $group_id, name: $name }]->(t:Entity { group_id: $group_id, uuid: $target_uuid }) \
+             RETURN r.payload ORDER BY r.valid_at ASC"
+        } else {
+            "MATCH (s:Entity { group_id: $group_id, uuid: $source_uuid })-[r:RELATES_TO { group_id: $group_id }]->(t:Entity { group_id: $group_id, uuid: $target_uuid }) \
+             RETURN r.payload ORDER BY r.valid_at ASC"
+        };
+        let q = format_cypher_with_params(&params, cypher)?;
+        let resp = self.graph_query(&q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| row_to_entity_edge(cols))
+            .collect()
+    }
+
+    async fn invalidate_edge(
+        &self,
+        group_id: &str,
+        edge_uuid: Uuid,
+        invalid_at: DateTime<Utc>,
+        expired_at: DateTime<Utc>,
+    ) -> Result<(), CoreError> {
+        let mut edge = self
+            .get_entity_edge(group_id, edge_uuid)
+            .await?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "entity_edge",
+                group_id: group_id.to_string(),
+                uuid: edge_uuid,
+            })?;
+        edge.invalid_at = Some(invalid_at);
+        edge.expired_at = Some(expired_at);
+        self.save_entity_edge(&edge).await
+    }
+
+    async fn search_edges_text(
+        &self,
+        group_id: &str,
+        query_text: &str,
+        limit: usize,
+    ) -> Result<Vec<EntityEdge>, CoreError> {
+        let q = if query_text.trim().is_empty() {
+            format_cypher_with_params(
+                &[
+                    ("group_id", serde_json::json!(group_id)),
+                    ("limit", serde_json::json!(limit)),
+                ],
+                "MATCH ()-[r:RELATES_TO { group_id: $group_id }]->() \
+                 RETURN r.payload ORDER BY r.valid_at DESC LIMIT $limit",
+            )?
+        } else {
+            format_cypher_with_params(
+                &[
+                    ("group_id", serde_json::json!(group_id)),
+                    ("needle", serde_json::json!(query_text.to_lowercase())),
+                    ("limit", serde_json::json!(limit)),
+                ],
+                "MATCH ()-[r:RELATES_TO { group_id: $group_id }]->() \
+                 WHERE toLower(r.fact) CONTAINS $needle OR toLower(r.name) CONTAINS $needle \
+                 RETURN r.payload ORDER BY r.valid_at DESC LIMIT $limit",
+            )?
+        };
+        let resp = self.graph_query(&q).await?;
+        extract_rows(&resp)
+            .iter()
+            .map(|cols| row_to_entity_edge(cols))
+            .collect()
+    }
+
+    async fn search_edges_vector(
+        &self,
+        _group_id: &str,
+        _embedding: &[f32],
+        _limit: usize,
+    ) -> Result<Vec<(EntityEdge, f32)>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn get_subgraph(
+        &self,
+        group_id: &str,
+        center_uuid: Uuid,
+        max_hops: usize,
+        as_of: Option<DateTime<Utc>>,
+    ) -> Result<Subgraph, CoreError> {
+        let hops = max_hops.max(1).min(8);
+        let q = format_cypher_with_params(
+            &[
+                ("group_id", serde_json::json!(group_id)),
+                ("center_uuid", serde_json::json!(center_uuid.to_string())),
+            ],
+            &format!(
+                "MATCH (c:Entity {{ group_id: $group_id, uuid: $center_uuid }})-[r:RELATES_TO*1..{hops}]-(o:Entity {{ group_id: $group_id }}) \
+                 UNWIND r AS rel \
+                 RETURN DISTINCT rel.payload"
+            ),
+        )?;
+        let resp = self.graph_query(&q).await?;
+        let mut edges = Vec::new();
+        let mut node_ids = BTreeSet::new();
+        node_ids.insert(center_uuid);
+
+        for cols in extract_rows(&resp) {
+            let edge = row_to_entity_edge(&cols)?;
+            if edge.matches_temporal(as_of, None, false) {
+                node_ids.insert(edge.source_node_uuid);
+                node_ids.insert(edge.target_node_uuid);
+                edges.push(edge);
+            }
+        }
+
+        let mut nodes_map = HashMap::new();
+        for id in node_ids {
+            if let Some(node) = self.get_entity(group_id, id).await? {
+                nodes_map.insert(id, node);
+            }
+        }
+        let mut nodes: Vec<EntityNode> = nodes_map.into_values().collect();
+        nodes.sort_by_key(|n| n.uuid);
+
+        Ok(Subgraph {
+            group_id: group_id.to_string(),
+            nodes,
+            edges,
+            episodes: Vec::new(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cypher_param_formatting_escapes_strings() {
+        let q = format_cypher_with_params(
+            &[("group_id", serde_json::json!("a\"b"))],
+            "MATCH (n { group_id: $group_id }) RETURN n",
+        )
+        .unwrap();
+        assert!(q.starts_with(r#"CYPHER group_id="a\"b" MATCH"#));
+    }
+}

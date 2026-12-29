@@ -1,0 +1,48 @@
+(
+    llm: (
+        // OpenAI-compatible endpoint (defaults to local Ollama).
+        base_url: "http://localhost:11434/v1",
+        api_key: None,
+        api_key_env: Some("OPENAI_API_KEY"),
+        chat_model: "qwen2.5:14b",
+        embedding_model: Some("nomic-embed-text"),
+        temperature: Some(0.0),
+        timeout_ms: 30000,
+        max_retries: 3,
+        initial_backoff_ms: 250,
+        max_backoff_ms: 4000,
+        use_json_schema_response_format: true,
+    ),
+    server: (
+        bind_addr: "127.0.0.1:8080",
+        mcp_http_path: "/mcp",
+        request_timeout_secs: 30,
+    ),
+    backend: (
+        kind: InMemory,
+        neo4j_uri: "127.0.0.1:7687",
+        neo4j_user: "neo4j",
+        neo4j_password_env: "NEO4J_PASSWORD",
+        falkordb_url: "redis://127.0.0.1:6379",
+        falkordb_graph: "temporalgraph",
+        dgraph_endpoint: "http://127.0.0.1:9080",
+        grafeo_data_dir: None,
+    ),
+    telemetry: (
+        service_name: "temporalgraph-server",
+        enable_otlp: false,
+        otlp_endpoint: Some("http://127.0.0.1:4317"),
+    ),
+    events: (
+        topic_prefix: "temporalgraph",
+        max_in_flight: 64,
+        nats_url: Some("nats://127.0.0.1:4222"),
+        nats_ingest_subject: "temporalgraph.episodes.*",
+        mqtt_host: Some("127.0.0.1"),
+        mqtt_port: Some(1883),
+        mqtt_ingest_topic: "temporalgraph/episodes/+",
+        kafka_brokers: Some("127.0.0.1:9092"),
+        kafka_group_id: "temporalgraph-events",
+        kafka_ingest_topics: ["temporalgraph.episodes"],
+    ),
+)

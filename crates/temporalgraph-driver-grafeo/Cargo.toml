@@ -1,0 +1,23 @@
+[package]
+name = "temporalgraph-driver-grafeo"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+experimental-grafeo-core = []
+integration-tests = []
+
+[dependencies]
+temporalgraph-core.workspace = true
+
+async-trait.workspace = true
+chrono.workspace = true
+grafeo-core = "0.6.2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
