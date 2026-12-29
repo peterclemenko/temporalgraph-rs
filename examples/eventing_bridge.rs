@@ -106,9 +106,11 @@ impl InboundDelivery for MemoryDelivery {
     }
 }
 
+type CapturedEvent = (String, String, HashMap<String, String>, OutboundEvent);
+
 #[derive(Default)]
 struct MemoryPublisher {
-    events: Mutex<Vec<(String, String, HashMap<String, String>, OutboundEvent)>>,
+    events: Mutex<Vec<CapturedEvent>>,
 }
 
 #[async_trait]

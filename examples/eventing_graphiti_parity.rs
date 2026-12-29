@@ -42,9 +42,11 @@ impl LlmClient for NoopLlm {
     }
 }
 
+type CapturedEvent = (String, String, HashMap<String, String>, OutboundEvent);
+
 #[derive(Default)]
 struct CapturePublisher {
-    items: Mutex<Vec<(String, String, HashMap<String, String>, OutboundEvent)>>,
+    items: Mutex<Vec<CapturedEvent>>,
 }
 
 #[async_trait]
